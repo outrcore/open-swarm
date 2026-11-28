@@ -375,6 +375,7 @@ def run_swarm(
     wt_base = repo.parent / f".open_swarm_{run_id}"
     wt_base.mkdir(parents=True, exist_ok=True)
     t_start = time.monotonic()
+    passing_diffs_by_id: dict[str, str] = {}
 
     def worker(idx: int, item: dict[str, Any]) -> dict[str, Any]:
         agent_id = str(item.get("agent_id") or f"coder-{chr(ord('a') + idx)}")
@@ -393,6 +394,36 @@ def run_swarm(
         wt = wt_base / agent_id
         t_ag0 = time.monotonic()
         _git(repo, "worktree", "add", "-B", branch, str(wt), "HEAD")
+
+        applied_deps: list[str] = []
+        raw_deps = item.get("depends_on")
+        if isinstance(raw_deps, list) and raw_deps:
+            for dep_id in raw_deps:
+                dep_key = str(dep_id)
+                dep_diff = passing_diffs_by_id.get(dep_key, "")
+                if not dep_diff.strip():
+                    continue
+                ap_proc = subprocess.run(
+                    ["git", "apply", "--whitespace=nowarn", "-"],
+                    input=dep_diff,
+                    cwd=str(wt),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if ap_proc.returncode == 0:
+                    _git(wt, "add", "-A")
+                    _git(
+                        wt,
+                        "-c", "user.name=OpenSwarm",
+                        "-c", "user.email=swarm@local",
+                        "commit",
+                        "-m", f"chore: inherit wave dependency {dep_key}",
+                        "--no-verify",
+                        check=False,
+                    )
+                    applied_deps.append(dep_key)
+
         res_info: dict[str, Any] = {
             "agent_id": agent_id,
             "ticket": ticket_id,
@@ -403,6 +434,7 @@ def run_swarm(
             "device_name": assigned_device_name,
             "branch": branch,
             "worktree": str(wt),
+            "inherited_deps": applied_deps,
             "stage": "worktree",
             "written_files": [],
             "base_file_hashes": {},
@@ -754,6 +786,7 @@ def run_swarm(
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
+            wave_results: list[dict[str, Any]] = []
             with ThreadPoolExecutor(max_workers=max(1, len(wave))) as pool:
                 futs = [
                     pool.submit(
@@ -764,7 +797,14 @@ def run_swarm(
                     for t in wave
                 ]
                 for f in as_completed(futs):
-                    agent_results.append(f.result())
+                    r = f.result()
+                    wave_results.append(r)
+                    agent_results.append(r)
+            for r in wave_results:
+                tid = str(r.get("ticket") or "")
+                rdiff = str(r.get("diff") or "")
+                if tid and r.get("tests_ok") and rdiff.strip():
+                    passing_diffs_by_id[tid] = rdiff
         agent_results.sort(key=lambda r: r["agent_id"])
     finally:
         if not keep_worktrees:

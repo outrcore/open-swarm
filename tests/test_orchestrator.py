@@ -897,6 +897,97 @@ class ReviewAndRepairAgentTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "request_changes")
         self.assertEqual(res["diff"], "+attempt_2")
 
+    def test_two_wave_dag_inherits_passing_diffs_without_mutating_base_repo(self) -> None:
+        import http.server
+        import subprocess
+        import tempfile
+        import threading
+        from pathlib import Path
+        from swarm_run import run_swarm
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=str(repo), check=True)
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+            class FakeLLMHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def do_POST(self):
+                    clen = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                    txt = json.dumps(body.get("messages") or [])
+                    if "Ticket wave-a" in txt:
+                        reply = "```file:helper_mod.py\ndef add(a, b):\n    return a + b\n```"
+                    else:
+                        reply = (
+                            "```file:consumer_mod.py\nfrom helper_mod import add\n\n"
+                            "def double_sum(a, b):\n    return add(a, b) * 2\n```"
+                        )
+                    payload = {
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+                    }
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeLLMHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                tasks = [
+                    {
+                        "id": "wave-a",
+                        "title": "Create helper",
+                        "spec": "Create helper_mod.py",
+                        "acceptance_cmd": "python3 -c \"import helper_mod; assert helper_mod.add(2, 3) == 5\"",
+                    },
+                    {
+                        "id": "wave-b",
+                        "title": "Create consumer",
+                        "depends_on": ["wave-a"],
+                        "spec": "Create consumer_mod.py using helper_mod",
+                        "acceptance_cmd": "python3 -c \"import consumer_mod; assert consumer_mod.double_sum(2, 3) == 10\"",
+                    },
+                ]
+                rec = run_swarm(
+                    repo=repo,
+                    tasks=tasks,
+                    base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+                    model="fake-model",
+                    api_key="test-key",
+                    spend_cap_usd=1.0,
+                    use_tool_loop=False,
+                    auto_review=False,
+                    keep_worktrees=False,
+                    run_id="dag-inherit-test",
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            self.assertEqual(rec["passed_count"], 2)
+            by_ticket = {r["ticket"]: r for r in rec["results"]}
+            self.assertTrue(by_ticket["wave-a"]["tests_ok"])
+            self.assertTrue(by_ticket["wave-b"]["tests_ok"])
+            self.assertEqual(by_ticket["wave-b"]["inherited_deps"], ["wave-a"])
+            self.assertIn("consumer_mod.py", by_ticket["wave-b"]["diff"])
+            self.assertNotIn("helper_mod.py", by_ticket["wave-b"]["diff"])
+            self.assertFalse((repo / "helper_mod.py").exists())
+            self.assertFalse((repo / "consumer_mod.py").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

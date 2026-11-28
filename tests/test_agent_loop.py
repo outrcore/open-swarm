@@ -1242,6 +1242,15 @@ class Phase2BSwarmRunTests(unittest.TestCase):
             self.assertEqual(compacted[3]["content"], "[CONTRACT] keep API v2")
             self.assertIn("Compacted tool output: read_file", compacted[2]["content"])
 
+    def test_xml_tool_call_fallback_with_unescaped_quotes(self) -> None:
+        from agent_loop import _extract_fenced_tool_calls
+
+        calls = _extract_fenced_tool_calls(
+            '<tool_call>\n<function=write_file>\n<parameter=path>\napp.py\n</parameter>\n'
+            '<parameter=content>\nprint("hello")\n</parameter>\n</function>\n</tool_call>'
+        )
+        self.assertEqual(calls, [("write_file", {"path": "app.py", "content": 'print("hello")'})])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

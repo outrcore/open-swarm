@@ -1831,10 +1831,37 @@ def _openai_chat_turn(
     }
 
 
+_XML_TOOL_CALL_RE = re.compile(
+    r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*</tool_call>",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_PARAM_RE = re.compile(
+    r"<parameter=([^>\s]+)>\r?\n?(.*?)\r?\n?</parameter>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
 def _extract_fenced_tool_calls(content: str) -> list[tuple[str, Any]]:
-    """Extract tool invocations from ```tool or ```json fenced blocks."""
+    """Extract tool invocations from ```tool / ```json fenced blocks or Qwen XML `<tool_call>` tags."""
     calls: list[tuple[str, Any]] = []
-    for match in _TOOL_FENCE_RE.finditer(content or ""):
+    txt = content or ""
+    if "<tool_call>" in txt:
+        for match in _XML_TOOL_CALL_RE.finditer(txt):
+            fname = match.group(1).strip()
+            body = match.group(2)
+            args: dict[str, Any] = {}
+            for pm in _XML_PARAM_RE.finditer(body):
+                pname = pm.group(1).strip()
+                pval = pm.group(2)
+                if pval.strip().lower() in ("true", "false"):
+                    args[pname] = pval.strip().lower() == "true"
+                else:
+                    args[pname] = pval
+            if fname:
+                calls.append((fname, args))
+    if calls:
+        return calls
+    for match in _TOOL_FENCE_RE.finditer(txt):
         lang = match.group(1).lower()
         body = match.group(2).strip()
         if not body:
