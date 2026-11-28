@@ -413,6 +413,8 @@ class DetectFileCollisionsTests(unittest.TestCase):
             bad_ok, bad_err = check_python_syntax(root, ["bad.py"])
             self.assertFalse(bad_ok)
             self.assertIn("bad.py:1:", bad_err)
+            self.assertIn("def broken(:", bad_err)
+            self.assertIn("^", bad_err)
 
             static = root / "static"
             static.mkdir(parents=True, exist_ok=True)

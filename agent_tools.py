@@ -546,7 +546,17 @@ def check_python_syntax(worktree: Path, rel_paths: Sequence[str] | None = None) 
             rel_s = path.relative_to(root).as_posix()
             line_no = exc.lineno or 0
             offset = exc.offset or 0
-            errors.append(f"{rel_s}:{line_no}:{offset}: {exc.msg}")
+            err_lines = [f"{rel_s}:{line_no}:{offset}: {exc.msg}"]
+            src_lines = src.splitlines()
+            if line_no > 0 and src_lines:
+                lo = max(1, line_no - 2)
+                hi = min(len(src_lines), line_no + 2)
+                for ln in range(lo, hi + 1):
+                    mark = ">" if ln == line_no else " "
+                    err_lines.append(f"  {mark} {ln:4d} | {src_lines[ln - 1]}")
+                    if ln == line_no and offset > 0:
+                        err_lines.append("         | " + (" " * max(0, offset - 1)) + "^")
+            errors.append("\n".join(err_lines))
         except Exception as exc:
             errors.append(f"{path.name}: {exc}")
     if errors:

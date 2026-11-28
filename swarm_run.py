@@ -596,14 +596,14 @@ def run_swarm(
             ]
             written: list[str] = []
 
-            def _run_turn() -> dict[str, Any]:
+            def _run_turn(temp_override: float | None = None) -> dict[str, Any]:
                 resp_turn = openai_chat(
                     base_url=item_base_url,
                     api_key=api_key,
                     model=item_model,
                     messages=convo,
                     max_tokens=item_max_tokens,
-                    temperature=item_temp,
+                    temperature=(item_temp if temp_override is None else float(temp_override)),
                     stream=True,
                     on_delta=_on_delta,
                 )
@@ -627,8 +627,8 @@ def run_swarm(
                 _emit_agent(prog_state["stage"], force=True)
                 return resp_turn
 
-            def _run_turn_with_continuations(max_cont: int = 3) -> dict[str, Any]:
-                turn_resp = _run_turn()
+            def _run_turn_with_continuations(max_cont: int = 3, temp_override: float | None = None) -> dict[str, Any]:
+                turn_resp = _run_turn(temp_override=temp_override)
                 combined = turn_resp.get("content") or ""
                 for _cont_idx in range(max_cont):
                     if turn_resp.get("finish_reason") != "length":
@@ -642,7 +642,7 @@ def run_swarm(
                         }
                     )
                     _emit_agent("coding", force=True)
-                    turn_resp = _run_turn()
+                    turn_resp = _run_turn(temp_override=temp_override)
                     combined += turn_resp.get("content") or ""
                 merged_resp = dict(turn_resp)
                 merged_resp["content"] = combined
@@ -766,7 +766,8 @@ def run_swarm(
                         ),
                     }
                 )
-                resp = _run_turn_with_continuations()
+                repair_temp = min(0.35, 0.15 * res_info["repair_attempts"]) if item_temp <= 0.0 else item_temp
+                resp = _run_turn_with_continuations(temp_override=repair_temp)
                 for rel_w in apply_file_blocks(wt, resp["content"]):
                     if rel_w not in written:
                         written.append(rel_w)
