@@ -755,18 +755,20 @@ def run_swarm(
                     if written and res_info.get("test_output")
                     else "No ```file:...``` blocks were emitted. Keep reasoning brief and output complete ```file:...``` blocks now."
                 )
-                convo.append({"role": "assistant", "content": resp.get("content") or ""})
-                convo.append(
+                convo = [
+                    convo[0],
+                    convo[1],
+                    {"role": "assistant", "content": (resp.get("content") or "")[-6000:]},
                     {
                         "role": "user",
                         "content": (
                             f"Repair attempt {res_info['repair_attempts']}/{repairs_allowed}. Verification failed:\n"
                             f"```\n{fail_reason}\n```\n"
-                            "Respond ONLY with complete ```file:...``` blocks fixing the failure."
+                            "Do NOT copy your previous broken code verbatim; fix the specific error shown above and output complete ```file:...``` blocks."
                         ),
-                    }
-                )
-                repair_temp = min(0.35, 0.15 * res_info["repair_attempts"]) if item_temp <= 0.0 else item_temp
+                    },
+                ]
+                repair_temp = min(0.70, 0.25 * res_info["repair_attempts"]) if item_temp <= 0.0 else item_temp
                 resp = _run_turn_with_continuations(temp_override=repair_temp)
                 for rel_w in apply_file_blocks(wt, resp["content"]):
                     if rel_w not in written:
