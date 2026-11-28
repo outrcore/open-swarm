@@ -28,7 +28,7 @@ import urllib.error
 from urllib.parse import parse_qs, urlsplit
 import urllib.request
 
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -499,7 +499,7 @@ class DesktopAppState:
         api_key: str,
         spend_cap_usd: float,
         tasks: list[dict[str, Any]],
-        max_tokens: int = 4096,
+        max_tokens: int | None = None,
         mode: str = "swarm",
         goal: str | None = None,
         max_repair_turns: int = 2,
@@ -547,7 +547,7 @@ class DesktopAppState:
                 health_timeout_s=max(1, int(rc_dict.get("health_timeout_s") or 30)),
                 use_tool_loop=bool(rc_dict.get("use_tool_loop", True)),
                 max_tool_turns=max(1, int(rc_dict.get("max_tool_turns") or 6)),
-                max_tokens=int(max_tokens),
+                max_tokens=(int(max_tokens) if max_tokens is not None and int(max_tokens) > 0 else 4096),
             )
         elif not tasks and not clean_goal:
             raise ValueError("Enter a goal or at least one agent ticket")
@@ -600,7 +600,7 @@ class DesktopAppState:
             "backend_url": backend_url,
             "model": model,
             "spend_cap_usd": float(spend_cap_usd),
-            "max_tokens": int(max_tokens),
+            "max_tokens": (int(max_tokens) if max_tokens is not None and int(max_tokens) > 0 else None),
             "max_repair_turns": int(max_repair_turns),
             "auto_review": bool(auto_review),
             "use_tool_loop": bool(use_tool_loop),
@@ -691,6 +691,11 @@ class DesktopAppState:
                         "stage": new_stage,
                         "reasoning_chars": int(ev.get("reasoning_chars") or 0),
                         "content_chars": int(ev.get("content_chars") or 0),
+                        "prompt_tokens": int(ev.get("prompt_tokens") or prev.get("prompt_tokens") or 0),
+                        "cached_tokens": int(ev.get("cached_tokens") or prev.get("cached_tokens") or 0),
+                        "completion_tokens": int(ev.get("completion_tokens") or prev.get("completion_tokens") or 0),
+                        "total_tokens": int(ev.get("total_tokens") or prev.get("total_tokens") or 0),
+                        "tok_s": ev.get("tok_s") if ev.get("tok_s") is not None else prev.get("tok_s"),
                         "snippet": str(ev.get("snippet") or prev.get("snippet") or ""),
                         "updated_at": ev_ts,
                     }
@@ -817,7 +822,7 @@ class DesktopAppState:
                             judge_model=judge_model or model,
                             api_key=api_key or "outrcore-swarm",
                             spend_cap_usd=float(spend_cap_usd),
-                            max_tokens=int(max_tokens),
+                            max_tokens=(int(max_tokens) if max_tokens is not None and int(max_tokens) > 0 else None),
                             keep_worktrees=True,
                             on_progress=_on_progress,
                             runner_fn=self.runner_fn,
@@ -830,7 +835,7 @@ class DesktopAppState:
                             "model": model,
                             "api_key": api_key or "outrcore-swarm",
                             "spend_cap_usd": float(spend_cap_usd),
-                            "max_tokens": int(max_tokens),
+                            "max_tokens": (int(max_tokens) if max_tokens is not None and int(max_tokens) > 0 else None),
                             "keep_worktrees": True,
                             "on_progress": _on_progress,
                         }
@@ -882,6 +887,11 @@ class DesktopAppState:
                         "stage": str(r.get("stage") or ("passed" if r.get("tests_ok") else "failed")),
                         "reasoning_chars": len(r.get("reasoning_preview") or "") or prev_l.get("reasoning_chars", 0),
                         "content_chars": len(r.get("output_preview") or "") or prev_l.get("content_chars", 0),
+                        "prompt_tokens": int(r.get("prompt_tokens") or prev_l.get("prompt_tokens") or 0),
+                        "cached_tokens": int(r.get("cached_tokens") or prev_l.get("cached_tokens") or 0),
+                        "completion_tokens": int(r.get("completion_tokens") or prev_l.get("completion_tokens") or 0),
+                        "total_tokens": int(r.get("prompt_tokens") or 0) + int(r.get("completion_tokens") or 0),
+                        "tok_s": r.get("tok_s") if r.get("tok_s") is not None else prev_l.get("tok_s"),
                         "snippet": str(r.get("error") or r.get("output_preview") or prev_l.get("snippet") or "")[-140:],
                         "updated_at": merged["finished_at"],
                     }
@@ -1862,7 +1872,11 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                         spend_cap_usd=float(body.get("spend_cap_usd") or 0.50),
                         tasks=list(body.get("tasks") or []),
                         goal=(str(body["goal"]).strip() if body.get("goal") else None),
-                        max_tokens=int(body.get("max_tokens") or 4096),
+                        max_tokens=(
+                            int(body["max_tokens"])
+                            if body.get("max_tokens") not in (None, "", 0, "0")
+                            else None
+                        ),
                         mode=str(body.get("mode") or "swarm"),
                         max_repair_turns=int(body.get("max_repair_turns") if body.get("max_repair_turns") is not None else 2),
                         auto_review=bool(body.get("auto_review", True)),

@@ -399,6 +399,42 @@ class DetectFileCollisionsTests(unittest.TestCase):
         collisions = detect_file_collisions(results)
         self.assertEqual(collisions, {"open_swarm/shared.py": ["coder-a", "coder-b"]})
 
+    def test_preflight_python_syntax_and_web_ui_non_blank(self) -> None:
+        from agent_tools import check_python_syntax, check_web_ui_non_blank
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "ok.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            ok_syn, err_syn = check_python_syntax(root, ["ok.py"])
+            self.assertTrue(ok_syn)
+            self.assertEqual(err_syn, "")
+
+            (root / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            bad_ok, bad_err = check_python_syntax(root, ["bad.py"])
+            self.assertFalse(bad_ok)
+            self.assertIn("bad.py:1:", bad_err)
+
+            static = root / "static"
+            static.mkdir(parents=True, exist_ok=True)
+            (static / "index.html").write_text(
+                '<!doctype html><html><body><canvas id="c"></canvas></body></html>\n',
+                encoding="utf-8",
+            )
+            stub_ok, stub_err = check_web_ui_non_blank(root, require_if_canvas=True)
+            self.assertFalse(stub_ok)
+            self.assertIn("blank stub", stub_err)
+
+            (static / "index.html").write_text(
+                '<!doctype html><html><body><canvas id="c"></canvas><script>'
+                'const cv = document.getElementById("c"); const ctx = cv.getContext("2d");'
+                'function drawFrame(){ ctx.fillRect(0, 0, 120, 120); requestAnimationFrame(drawFrame); } drawFrame();'
+                '</script></body></html>\n',
+                encoding="utf-8",
+            )
+            ui_ok, ui_err = check_web_ui_non_blank(root, require_if_canvas=True)
+            self.assertTrue(ui_ok)
+            self.assertEqual(ui_err, "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -517,3 +517,102 @@ def detect_file_collisions(results: list[dict[str, Any]]) -> dict[str, list[str]
         for rel_path, agent_ids in sorted(file_agents.items())
         if len(agent_ids) >= 2
     }
+
+
+def check_python_syntax(worktree: Path, rel_paths: Sequence[str] | None = None) -> tuple[bool, str]:
+    """Compile Python files in `worktree` via `ast.parse` + `compile`, returning `(ok, error_report)`."""
+    root = Path(worktree).resolve()
+    targets: list[Path] = []
+    if rel_paths is not None:
+        for rel in rel_paths:
+            if not str(rel).endswith(".py"):
+                continue
+            cand = (root / str(rel)).resolve()
+            if cand.is_file() and root in cand.parents:
+                targets.append(cand)
+    else:
+        for cand in _iter_repo_files(root):
+            if cand.suffix.lower() == ".py":
+                targets.append(cand)
+
+    errors: list[str] = []
+    for path in targets:
+        try:
+            src = path.read_text(encoding="utf-8", errors="replace")
+            rel_s = path.relative_to(root).as_posix()
+            ast.parse(src, filename=rel_s)
+            compile(src, rel_s, "exec")
+        except SyntaxError as exc:
+            rel_s = path.relative_to(root).as_posix()
+            line_no = exc.lineno or 0
+            offset = exc.offset or 0
+            errors.append(f"{rel_s}:{line_no}:{offset}: {exc.msg}")
+        except Exception as exc:
+            errors.append(f"{path.name}: {exc}")
+    if errors:
+        return False, "Python syntax check failed:\n" + "\n".join(errors)
+    return True, ""
+
+
+_CANVAS_RE = re.compile(r"<canvas\b", re.IGNORECASE)
+_SCRIPT_BODY_RE = re.compile(r"<script(?:\s+[^>]*)?>(.*?)</script>", re.DOTALL | re.IGNORECASE)
+_SCRIPT_SRC_RE = re.compile(r'<script\b[^>]*\bsrc=["\']([^"\']+)["\']', re.IGNORECASE)
+_DRAW_HINT_RE = re.compile(
+    r"(?:getContext|requestAnimationFrame|webgl|fillRect|stroke|beginPath|lineTo|fillText|createBuffer|THREE\.)",
+    re.IGNORECASE,
+)
+
+
+def check_web_ui_non_blank(
+    worktree: Path,
+    rel_paths: Sequence[str] | None = None,
+    *,
+    require_if_canvas: bool = False,
+) -> tuple[bool, str]:
+    """Verify `<canvas>` web UI HTML files are backed by real drawing/rendering JS rather than blank stubs."""
+    root = Path(worktree).resolve()
+    candidates: list[Path] = []
+    if rel_paths is not None and not require_if_canvas:
+        for rel in rel_paths:
+            if str(rel).lower().endswith((".html", ".htm")):
+                cand = (root / str(rel)).resolve()
+                if cand.is_file() and root in cand.parents:
+                    candidates.append(cand)
+    else:
+        for default_rel in ("static/index.html", "index.html"):
+            cand = (root / default_rel).resolve()
+            if cand.is_file():
+                candidates.append(cand)
+        if not candidates:
+            for cand in _iter_repo_files(root):
+                if cand.suffix.lower() in (".html", ".htm"):
+                    candidates.append(cand)
+
+    if not candidates:
+        if require_if_canvas:
+            return False, "Web UI verification failed: no HTML canvas entrypoint found."
+        return True, ""
+
+    for html_path in candidates:
+        html_src = html_path.read_text(encoding="utf-8", errors="replace")
+        if not _CANVAS_RE.search(html_src):
+            if require_if_canvas:
+                return False, f"Web UI check failed ({html_path.relative_to(root).as_posix()}): missing <canvas> element."
+            continue
+        js_chunks = [m.group(1) or "" for m in _SCRIPT_BODY_RE.finditer(html_src)]
+        for src_ref in _SCRIPT_SRC_RE.findall(html_src):
+            clean_ref = src_ref.lstrip("/").split("?")[0]
+            for base in (html_path.parent, root):
+                ref_file = (base / clean_ref).resolve()
+                if ref_file.is_file() and root in ref_file.parents:
+                    js_chunks.append(ref_file.read_text(encoding="utf-8", errors="replace"))
+                    break
+        combined_js = "\n".join(js_chunks).strip()
+        if len(combined_js) < 120 or not _DRAW_HINT_RE.search(combined_js):
+            rel_s = html_path.relative_to(root).as_posix()
+            return (
+                False,
+                f"Web UI check failed ({rel_s}): <canvas> is a blank stub without active 2D/WebGL rendering JS "
+                f"(js_chars={len(combined_js)}). Add complete interactive canvas/WebGL rendering code.",
+            )
+    return True, ""

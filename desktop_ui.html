@@ -1018,8 +1018,8 @@ function renderRun(rec) {
         stage: l.stage || "queued",
         snippet: l.snippet || "Working…",
         repair: 0,
-        toks: 0,
-        tok_s: null
+        toks: l.completion_tokens || 0,
+        tok_s: l.tok_s ?? null
       }));
 
   const count = Math.max(1, nodes.length);

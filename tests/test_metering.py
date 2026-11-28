@@ -110,7 +110,7 @@ class OpenSwarmMeteringTest(unittest.TestCase):
             self.assertIn("return 42", (root / "partial.py").read_text(encoding="utf-8"))
 
     def test_run_swarm_emits_progress_and_reports_empty_blocks_error(self) -> None:
-        self.assertEqual(inspect.signature(run_swarm).parameters["max_tokens"].default, 4096)
+        self.assertIsNone(inspect.signature(run_swarm).parameters["max_tokens"].default)
 
         class EmptySSEHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args) -> None:

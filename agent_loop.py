@@ -1703,7 +1703,7 @@ def _openai_chat_turn(
     model: str,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
-    max_tokens: int = 2048,
+    max_tokens: int | None = None,
     temperature: float = 0.0,
     timeout_s: int = 180,
     stream: bool = True,
@@ -1713,10 +1713,11 @@ def _openai_chat_turn(
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": stream,
     }
+    if max_tokens is not None and int(max_tokens) > 0:
+        payload["max_tokens"] = int(max_tokens)
     if tools is not None:
         payload["tools"] = tools
     if stream:
@@ -2049,7 +2050,7 @@ def run_agent_loop(
     agent_id: str = "agent-a",
     readonly_paths: Sequence[str] = (),
     max_turns: int = 8,
-    max_tokens: int = 2048,
+    max_tokens: int | None = None,
     temperature: float = 0.0,
     timeout_s: int = 180,
     compact_threshold_chars: int = 18000,

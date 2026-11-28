@@ -42,7 +42,7 @@ SWARM_DIR = Path(__file__).resolve().parent
 if str(SWARM_DIR) not in sys.path:
     sys.path.insert(0, str(SWARM_DIR))
 
-NODE_VERSION = "0.5.2"
+NODE_VERSION = "0.5.3"
 DEFAULT_PORT = 18799
 MAX_BUNDLE_BYTES = 32 * 1024 * 1024  # 32 MiB
 MAX_PAIR_ATTEMPTS = 5
@@ -1093,7 +1093,8 @@ class SwarmNodeServer:
         spend_cap_usd = None if spend_cap_raw is None else float(spend_cap_raw)
         max_repair_turns = int(body.get("max_repair_turns", 2))
         auto_review = bool(body.get("auto_review", False))
-        max_tokens = int(body.get("max_tokens", 4096))
+        raw_mt = body.get("max_tokens")
+        max_tokens = int(raw_mt) if raw_mt not in (None, "", 0, "0") else None
         exec_model = str(body.get("model") or task.get("model") or "default")
 
         parsed = {

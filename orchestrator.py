@@ -983,7 +983,7 @@ def run_tournament(
     judge_model: str | None = None,
     api_key: str = "outrcore-swarm",
     spend_cap_usd: float | None = 1.0,
-    max_tokens: int = 4096,
+    max_tokens: int | None = None,
     keep_worktrees: bool = True,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     runner_fn: Callable[..., dict[str, Any]] | None = None,

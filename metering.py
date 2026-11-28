@@ -128,6 +128,7 @@ class RunMeter:
                 "uncached_input_tokens": u_tot,
                 "cached_input_tokens": c_tot,
                 "completion_tokens": o_tot,
+                "total_tokens": p_tot + o_tot,
                 "cache_hit_pct": round((c_tot / p_tot * 100.0) if p_tot > 0 else 0.0, 2),
                 "aggregate_tok_s": round((o_tot / wall_s) if wall_s > 0 else 0.0, 2),
                 "mean_ttft_ms": round(sum(all_ttft) / len(all_ttft), 2) if all_ttft else None,
@@ -146,6 +147,7 @@ class RunMeter:
                         "cached_tokens": a.cached_tokens,
                         "cache_hit_pct": round(a.cache_hit_pct, 2),
                         "completion_tokens": a.completion_tokens,
+                        "total_tokens": a.prompt_tokens + a.completion_tokens,
                         "avg_tok_s": round(a.avg_tok_s, 2),
                         "wall_s": round(a.wall_s, 3),
                     }

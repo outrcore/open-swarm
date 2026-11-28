@@ -988,6 +988,97 @@ class ReviewAndRepairAgentTests(unittest.TestCase):
             self.assertFalse((repo / "helper_mod.py").exists())
             self.assertFalse((repo / "consumer_mod.py").exists())
 
+    def test_unlimited_max_tokens_auto_continuation_and_live_token_counters(self) -> None:
+        import http.server
+        import subprocess
+        from swarm_run import openai_chat, run_swarm
+
+        seen_payloads: list[dict] = []
+        call_count = [0]
+
+        class _ContHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0") or "0")
+                req_obj = json.loads(self.rfile.read(n).decode("utf-8"))
+                seen_payloads.append(req_obj)
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    chunk_txt = (
+                        'data: {"choices":[{"delta":{"content":"```file:split_mod.py\\ndef half():\\n"}}]}\n\n'
+                        'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":30,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":10}}}\n\n'
+                        "data: [DONE]\n\n"
+                    ).encode("utf-8")
+                else:
+                    chunk_txt = (
+                        'data: {"choices":[{"delta":{"content":"    return 7\\n```\\n"}}]}\n\n'
+                        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":30}}}\n\n'
+                        "data: [DONE]\n\n"
+                    ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(chunk_txt)))
+                self.end_headers()
+                self.wfile.write(chunk_txt)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ContHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            direct = openai_chat(
+                base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+                api_key="k",
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+            self.assertNotIn("max_tokens", seen_payloads[0])
+            self.assertEqual(direct["finish_reason"], "length")
+
+            call_count[0] = 0
+            seen_payloads.clear()
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                (repo / "README.md").write_text("hi\n", encoding="utf-8")
+                subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "t@local"], cwd=str(repo), check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+                subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+                live_events: list[dict] = []
+                rec = run_swarm(
+                    repo=repo,
+                    tasks=[
+                        {
+                            "id": "split-task",
+                            "title": "Split continuation task",
+                            "spec": "Create split_mod.py",
+                            "acceptance_cmd": "python3 -c \"import split_mod; assert split_mod.half() == 7\"",
+                        }
+                    ],
+                    base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+                    model="m",
+                    api_key="k",
+                    max_tokens=None,
+                    use_tool_loop=False,
+                    auto_review=False,
+                    on_progress=live_events.append,
+                    run_id="cont-tok-test",
+                )
+                self.assertEqual(rec["passed_count"], 1)
+                self.assertNotIn("max_tokens", seen_payloads[0])
+                self.assertEqual(rec["metering"]["completion_tokens"], 32)
+                self.assertEqual(rec["metering"]["total_tokens"], 112)
+                stage_tok_events = [e for e in live_events if e.get("kind") == "agent_stage" and "total_tokens" in e]
+                self.assertTrue(len(stage_tok_events) >= 1)
+                self.assertGreater(stage_tok_events[-1]["total_tokens"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

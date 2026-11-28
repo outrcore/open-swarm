@@ -134,6 +134,8 @@ def _parse_sse_chunk(
     if isinstance(chunk.get("timings"), dict):
         state["timings"] = chunk["timings"]
     choice = (chunk.get("choices") or [{}])[0]
+    if choice.get("finish_reason") is not None:
+        state["finish_reason"] = choice.get("finish_reason")
     delta = choice.get("delta") or choice.get("message") or {}
     r_piece = delta.get("reasoning_content") or ""
     c_piece = delta.get("content") or ""
@@ -155,7 +157,7 @@ def openai_chat(
     api_key: str,
     model: str,
     messages: list[dict[str, str]],
-    max_tokens: int = 4096,
+    max_tokens: int | None = None,
     temperature: float = 0.0,
     timeout_s: int = 180,
     stream: bool = False,
@@ -167,10 +169,11 @@ def openai_chat(
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": stream,
     }
+    if max_tokens is not None and int(max_tokens) > 0:
+        payload["max_tokens"] = int(max_tokens)
     if stream:
         payload["stream_options"] = {"include_usage": True}
     req = urllib.request.Request(
@@ -187,7 +190,7 @@ def openai_chat(
     t0 = time.monotonic()
     content_chunks: list[str] = []
     reasoning_chunks: list[str] = []
-    state: dict[str, Any] = {"usage": {}, "timings": {}, "t_first_tok": None}
+    state: dict[str, Any] = {"usage": {}, "timings": {}, "t_first_tok": None, "finish_reason": None}
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if "text/event-stream" in ctype:
@@ -230,6 +233,8 @@ def openai_chat(
                     content_chunks.append(msg["content"])
                 state["usage"] = data.get("usage") or {}
                 state["timings"] = data.get("timings") or {}
+                if choice.get("finish_reason") is not None:
+                    state["finish_reason"] = choice.get("finish_reason")
     t_end = time.monotonic()
     elapsed_s = max(0.001, t_end - t0)
     reasoning_content = "".join(reasoning_chunks)
@@ -259,6 +264,7 @@ def openai_chat(
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "completion_tokens": completion_tokens,
+        "finish_reason": state.get("finish_reason"),
         "gen_s": gen_s,
         "tok_s": tok_s,
         "ttft_ms": ttft_ms,
@@ -297,7 +303,7 @@ def run_swarm(
     api_key: str = "outrcore-swarm",
     pricing: PricingSchedule | None = None,
     spend_cap_usd: float | None = 1.0,
-    max_tokens: int = 4096,
+    max_tokens: int | None = None,
     keep_worktrees: bool = False,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     max_repair_turns: int = 2,
@@ -384,7 +390,13 @@ def run_swarm(
         item_model = str(item.get("model") or model)
         item_base_url = str(item.get("base_url") or base_url)
         item_lane = str(item.get("lane") or "coder")
-        item_max_tokens = int(item.get("max_tokens") or max_tokens)
+        raw_item_mt = item.get("max_tokens")
+        if raw_item_mt not in (None, "", 0, "0"):
+            item_max_tokens: int | None = int(raw_item_mt)
+        elif max_tokens is not None and int(max_tokens) > 0:
+            item_max_tokens = int(max_tokens)
+        else:
+            item_max_tokens = None
         item_temp = float(item.get("temperature") if item.get("temperature") is not None else 0.0)
         assign = routing_assignments[idx] if idx < len(routing_assignments) else {}
         assigned_device_id = str(assign.get("device_id") or "local")
@@ -456,6 +468,7 @@ def run_swarm(
             "stage": "worktree",
             "reasoning_chars": 0,
             "content_chars": 0,
+            "turn_chars": 0,
             "snippet": "",
             "last_emit": 0.0,
         }
@@ -467,6 +480,8 @@ def run_swarm(
             if not force and not changed and (now - prog_state["last_emit"]) < 0.4:
                 return
             prog_state["last_emit"] = now
+            live_comp = int(res_info["completion_tokens"]) + (int(prog_state["turn_chars"]) // 4)
+            live_prompt = int(res_info["prompt_tokens"])
             _emit_progress(
                 {
                     "kind": "agent_stage",
@@ -478,11 +493,17 @@ def run_swarm(
                     "stage": stage,
                     "reasoning_chars": prog_state["reasoning_chars"],
                     "content_chars": prog_state["content_chars"],
+                    "prompt_tokens": live_prompt,
+                    "cached_tokens": int(res_info["cached_tokens"]),
+                    "completion_tokens": live_comp,
+                    "total_tokens": live_prompt + live_comp,
+                    "tok_s": res_info["tok_s"],
                     "snippet": prog_state["snippet"],
                 }
             )
 
         def _on_delta(kind: str, piece: str) -> None:
+            prog_state["turn_chars"] += len(piece)
             if kind == "reasoning":
                 prog_state["reasoning_chars"] += len(piece)
                 next_stage = "thinking" if prog_state["stage"] in ("worktree", "thinking") else prog_state["stage"]
@@ -594,6 +615,7 @@ def run_swarm(
                     gen_s=resp_turn["gen_s"],
                     ttft_ms=resp_turn["ttft_ms"],
                 )
+                prog_state["turn_chars"] = 0
                 res_info["reasoning_preview"] = (resp_turn.get("reasoning_content") or "")[-1200:]
                 res_info["output_preview"] = (resp_turn.get("content") or "")[-1200:]
                 res_info["completion_tokens"] += int(resp_turn["completion_tokens"])
@@ -601,12 +623,52 @@ def run_swarm(
                 res_info["cached_tokens"] += int(resp_turn["cached_tokens"])
                 res_info["tok_s"] = resp_turn["tok_s"]
                 res_info["ttft_ms"] = resp_turn["ttft_ms"]
+                res_info["finish_reason"] = resp_turn.get("finish_reason")
+                _emit_agent(prog_state["stage"], force=True)
                 return resp_turn
+
+            def _run_turn_with_continuations(max_cont: int = 3) -> dict[str, Any]:
+                turn_resp = _run_turn()
+                combined = turn_resp.get("content") or ""
+                for _cont_idx in range(max_cont):
+                    if turn_resp.get("finish_reason") != "length":
+                        break
+                    meter.check_cap()
+                    convo.append({"role": "assistant", "content": turn_resp.get("content") or ""})
+                    convo.append(
+                        {
+                            "role": "user",
+                            "content": "Continue directly from where your previous message stopped and complete any unfinished ```file:...``` blocks.",
+                        }
+                    )
+                    _emit_agent("coding", force=True)
+                    turn_resp = _run_turn()
+                    combined += turn_resp.get("content") or ""
+                merged_resp = dict(turn_resp)
+                merged_resp["content"] = combined
+                return merged_resp
 
             def _run_accept() -> None:
                 from agent_loop import scrub_secrets
+                from agent_tools import check_python_syntax, check_web_ui_non_blank
 
                 _emit_agent("testing", force=True)
+                syn_ok, syn_err = check_python_syntax(wt, written)
+                if not syn_ok:
+                    res_info["tests_ok"] = False
+                    res_info["test_output"] = scrub_secrets(syn_err)[-2000:]
+                    return
+                require_ui = bool(item.get("verify_web_ui"))
+                has_html = any(str(w).lower().endswith((".html", ".htm")) for w in written)
+                if require_ui or has_html:
+                    ui_ok, ui_err = check_web_ui_non_blank(
+                        wt, None if require_ui else written, require_if_canvas=require_ui
+                    )
+                    if not ui_ok:
+                        res_info["tests_ok"] = False
+                        res_info["test_output"] = scrub_secrets(ui_err)[-2000:]
+                        return
+
                 for pc_dir in wt.rglob("__pycache__"):
                     if pc_dir.is_dir():
                         shutil.rmtree(pc_dir, ignore_errors=True)
@@ -674,7 +736,7 @@ def run_swarm(
                     _run_accept()
                 resp = {"content": res_info["output_preview"], "reasoning_content": ""}
             else:
-                resp = _run_turn()
+                resp = _run_turn_with_continuations()
                 for rel_w in apply_file_blocks(wt, resp["content"]):
                     if rel_w not in written:
                         written.append(rel_w)
@@ -704,7 +766,7 @@ def run_swarm(
                         ),
                     }
                 )
-                resp = _run_turn()
+                resp = _run_turn_with_continuations()
                 for rel_w in apply_file_blocks(wt, resp["content"]):
                     if rel_w not in written:
                         written.append(rel_w)
@@ -716,9 +778,10 @@ def run_swarm(
                 res_info["base_file_hashes"] = compute_file_hashes(repo, written)
                 res_info["error"] = None
             else:
+                limit_lbl = str(item_max_tokens) if item_max_tokens is not None else "unlimited"
                 res_info["error"] = (
                     f"No ```file:...``` blocks emitted "
-                    f"(completion_tokens={res_info['completion_tokens']}/{item_max_tokens}; "
+                    f"(completion_tokens={res_info['completion_tokens']}/{limit_lbl}; "
                     f"reasoning_chars={len(resp.get('reasoning_content') or '')}, "
                     f"content_chars={len(resp.get('content') or '')})"
                 )
