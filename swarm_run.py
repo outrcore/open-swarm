@@ -217,11 +217,19 @@ def openai_chat(
     stream: bool = False,
     reasoning_effort: str | None = None,
     reasoning_budget: int | None = None,
+    max_thinking_chars: int | None = None,
+    allow_thinking_cutoff_retry: bool = True,
     on_delta: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     if not url.endswith("/v1/chat/completions") and "/v1/" not in url:
         url = base_url.rstrip("/") + "/v1/chat/completions"
+    eff_max_think_chars = 0
+    if max_thinking_chars is not None:
+        eff_max_think_chars = max(0, int(max_thinking_chars))
+    elif stream and reasoning_budget is not None and int(reasoning_budget) > 0:
+        eff_max_think_chars = max(int(reasoning_budget) * 5, 2400)
+
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -248,6 +256,7 @@ def openai_chat(
     content_chunks: list[str] = []
     reasoning_chunks: list[str] = []
     state: dict[str, Any] = {"usage": {}, "timings": {}, "t_first_tok": None, "finish_reason": None}
+    thinking_cutoff_triggered = False
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if "text/event-stream" in ctype:
@@ -265,6 +274,11 @@ def openai_chat(
                 except json.JSONDecodeError:
                     continue
                 _parse_sse_chunk(chunk, content_chunks, reasoning_chunks, state, time.monotonic(), on_delta=on_delta)
+                if eff_max_think_chars > 0 and not content_chunks:
+                    cur_r_chars = sum(len(x) for x in reasoning_chunks)
+                    if cur_r_chars >= eff_max_think_chars:
+                        thinking_cutoff_triggered = True
+                        break
         else:
             raw_text = resp.read().decode("utf-8", errors="replace").strip()
             if raw_text.startswith("data:"):
@@ -295,6 +309,55 @@ def openai_chat(
     t_end = time.monotonic()
     elapsed_s = max(0.001, t_end - t0)
     reasoning_content = "".join(reasoning_chunks)
+    if thinking_cutoff_triggered and allow_thinking_cutoff_retry and not content_chunks:
+        usage_p1 = state["usage"]
+        p1_prompt = int(usage_p1.get("prompt_tokens") or 0)
+        p1_cached = int((usage_p1.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        p1_comp = int(usage_p1.get("completion_tokens") or (len(reasoning_content) // 4))
+        digest = reasoning_content[-1200:]
+        bridge_msgs = list(messages) + [
+            {
+                "role": "assistant",
+                "content": f"[Thinking budget reached ({len(reasoning_content)} chars). Prior analysis tail:]\n{digest}",
+            },
+            {
+                "role": "user",
+                "content": "Thinking budget reached. Now emit your complete, verified implementation / answer directly without further thinking.",
+            },
+        ]
+        retry_resp = openai_chat(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            messages=bridge_msgs,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout_s=timeout_s,
+            stream=stream,
+            reasoning_effort="off",
+            reasoning_budget=0,
+            max_thinking_chars=0,
+            allow_thinking_cutoff_retry=False,
+            on_delta=on_delta,
+        )
+        tot_prompt = p1_prompt + int(retry_resp.get("prompt_tokens") or 0)
+        tot_cached = p1_cached + int(retry_resp.get("cached_tokens") or 0)
+        tot_comp = p1_comp + int(retry_resp.get("completion_tokens") or 0)
+        tot_gen_s = max(0.001, elapsed_s + float(retry_resp.get("gen_s") or 0.0))
+        return {
+            "content": str(retry_resp.get("content") or ""),
+            "reasoning_content": reasoning_content,
+            "prompt_tokens": tot_prompt,
+            "cached_tokens": tot_cached,
+            "completion_tokens": tot_comp,
+            "finish_reason": retry_resp.get("finish_reason"),
+            "thinking_cutoff": True,
+            "gen_s": tot_gen_s,
+            "tok_s": round(tot_comp / tot_gen_s, 2),
+            "ttft_ms": retry_resp.get("ttft_ms"),
+            "wall_s": elapsed_s + float(retry_resp.get("wall_s") or 0.0),
+        }
+
     content = "".join(content_chunks) or reasoning_content or ""
     usage = state["usage"]
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
@@ -384,6 +447,8 @@ def run_swarm(
     roster_profiles: list[dict[str, Any]] | None = None,
     max_delegation_depth: int = 2,
     max_subagents_per_agent: int = 3,
+    user_question_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    goal: str = "",
 ) -> dict[str, Any]:
     """Execute `tasks` in parallel isolated git worktrees and return metered diffs + test verdicts."""
     from agent_tools import build_agent_context_brief, detect_file_collisions
@@ -555,6 +620,7 @@ def run_swarm(
             "review": None,
             "subagents": [],
             "collaborations": [],
+            "questions_asked": [],
             "reasoning_preview": "",
             "output_preview": "",
             "completion_tokens": 0,
@@ -799,6 +865,127 @@ def run_swarm(
 
             can_delegate = bool(item.get("can_delegate", True))
 
+            def _make_question_handler(
+                *,
+                asker_id: str,
+                parent_id: str = "",
+                ctx_desc: str = "",
+                fallback_model: str = item_model,
+                fallback_url: str = item_base_url,
+            ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+                from orchestrator import answer_agent_question
+
+                def _handle_q(payload: dict[str, Any]) -> dict[str, Any]:
+                    q_id = f"q-{int(time.time()*1000)%1000000}-{len(res_info['questions_asked']) + 1}"
+                    q_target = str(payload.get("target") or "auto").strip().lower()
+                    _emit_progress(
+                        {
+                            "kind": "question_asked",
+                            "question_id": q_id,
+                            "from_agent": asker_id,
+                            "parent_agent": parent_id,
+                            "target": q_target,
+                            "ticket": ticket_id,
+                            "question": payload.get("question", ""),
+                            "options": payload.get("options") or [],
+                            "recommended": payload.get("recommended") or "",
+                            "context": payload.get("context") or "",
+                            "is_multi_select": bool(payload.get("is_multi_select", False)),
+                            "allow_custom": bool(payload.get("allow_custom", True)),
+                        }
+                    )
+                    board_ctx = ""
+                    if effective_board_store is not None and run_id:
+                        try:
+                            b_msgs = effective_board_store.read_board_messages(run_id)
+                            board_ctx = "\n".join(
+                                f"[{m.get('from_agent')}] {m.get('kind')}: {m.get('body')}"
+                                for m in (b_msgs or [])[-8:]
+                            )
+                        except Exception:
+                            board_ctx = ""
+
+                    ans_out: dict[str, Any]
+                    if q_target == "user":
+                        if user_question_handler is not None:
+                            u_payload = dict(payload)
+                            u_payload["question_id"] = q_id
+                            u_payload["ticket"] = ticket_id
+                            ans_out = dict(user_question_handler(u_payload) or {})
+                        else:
+                            ans_out = answer_agent_question(
+                                question=str(payload.get("question") or ""),
+                                options=list(payload.get("options") or []),
+                                context=str(payload.get("context") or ""),
+                                from_agent=asker_id,
+                                target="orchestrator",
+                                goal=goal or ctx_desc,
+                                board_context=board_ctx,
+                                recommended=str(payload.get("recommended") or ""),
+                                allow_custom=bool(payload.get("allow_custom", True)),
+                                is_multi_select=bool(payload.get("is_multi_select", False)),
+                                base_url=fallback_url,
+                                api_key=api_key,
+                                model=fallback_model,
+                                reasoning_effort="low",
+                            )
+                    else:
+                        eff_target = "parent" if (q_target == "parent" and parent_id) else "orchestrator"
+                        ans_out = answer_agent_question(
+                            question=str(payload.get("question") or ""),
+                            options=list(payload.get("options") or []),
+                            context=str(payload.get("context") or ""),
+                            from_agent=asker_id,
+                            target=eff_target,
+                            goal=ctx_desc if eff_target == "parent" else (goal or ctx_desc),
+                            board_context=board_ctx,
+                            recommended=str(payload.get("recommended") or ""),
+                            allow_custom=bool(payload.get("allow_custom", True)),
+                            is_multi_select=bool(payload.get("is_multi_select", False)),
+                            base_url=fallback_url,
+                            api_key=api_key,
+                            model=fallback_model,
+                            reasoning_effort="low",
+                        )
+                        p_t = int(ans_out.get("prompt_tokens") or 0)
+                        c_t = int(ans_out.get("cached_tokens") or 0)
+                        o_t = int(ans_out.get("completion_tokens") or 0)
+                        if p_t or o_t:
+                            try:
+                                meter.record_usage(
+                                    agent_id,
+                                    prompt_tokens=p_t,
+                                    cached_tokens=c_t,
+                                    completion_tokens=o_t,
+                                    gen_s=0.1,
+                                )
+                            except Exception:
+                                pass
+                            res_info["prompt_tokens"] += p_t
+                            res_info["cached_tokens"] += c_t
+                            res_info["completion_tokens"] += o_t
+                        if ans_out.get("escalate_to_user") and user_question_handler is not None:
+                            u_payload = dict(payload)
+                            u_payload["question_id"] = q_id
+                            u_payload["ticket"] = ticket_id
+                            u_payload["target"] = "user"
+                            u_payload["escalated_from"] = eff_target
+                            ans_out = dict(user_question_handler(u_payload) or ans_out)
+
+                    _emit_progress(
+                        {
+                            "kind": "question_answered",
+                            "question_id": q_id,
+                            "from_agent": asker_id,
+                            "answered_by": ans_out.get("answered_by") or q_target,
+                            "selected": list(ans_out.get("selected") or []),
+                            "answer": str(ans_out.get("answer") or ""),
+                        }
+                    )
+                    return ans_out
+
+                return _handle_q
+
             def _subagent_runner(**kwargs: Any) -> dict[str, Any]:
                 from agent_loop import run_agent_loop, scrub_secrets
 
@@ -887,6 +1074,14 @@ def run_swarm(
                         delegation_depth=sub_depth,
                         max_delegation_depth=max_delegation_depth,
                         max_subagents=max_subagents_per_agent,
+                        question_handler=_make_question_handler(
+                            asker_id=sub_id,
+                            parent_id=agent_id,
+                            ctx_desc=f"{title}\n{item['spec']}",
+                            fallback_model=sub_model,
+                            fallback_url=sub_url,
+                        ),
+                        parent_agent_id=agent_id,
                     )
                     tests_ok = bool(sub_res.get("ok"))
                     test_err = ""
@@ -1043,6 +1238,13 @@ def run_swarm(
                     delegation_depth=0,
                     max_delegation_depth=max_delegation_depth,
                     max_subagents=max_subagents_per_agent,
+                    question_handler=_make_question_handler(
+                        asker_id=agent_id,
+                        parent_id="",
+                        ctx_desc=f"{title}\n{item['spec']}",
+                        fallback_model=item_model,
+                        fallback_url=item_base_url,
+                    ),
                 )
                 res_info["turns"] = int(loop_res.get("turns") or 0)
                 res_info["tool_calls"] = int(loop_res.get("tool_calls") or 0)
@@ -1053,6 +1255,7 @@ def run_swarm(
                 res_info["reasoning_history"] = list(loop_res.get("reasoning_history") or res_info["reasoning_history"])
                 res_info["subagents"] = list(loop_res.get("subagents") or [])
                 res_info["collaborations"] = list(loop_res.get("collaborations") or [])
+                res_info["questions_asked"] = list(loop_res.get("questions_asked") or [])
                 res_info["completion_tokens"] += int(loop_res.get("completion_tokens") or 0)
                 res_info["prompt_tokens"] += int(loop_res.get("prompt_tokens") or 0)
                 res_info["cached_tokens"] += int(loop_res.get("cached_tokens") or 0)

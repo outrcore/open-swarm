@@ -904,6 +904,7 @@ class Phase2BACIUpgradeTests(unittest.TestCase):
             "spawn_subagent",
             "request_collaborator",
             "set_reasoning_effort",
+            "ask_question",
             "write_note",
             "finish",
         }
@@ -1364,6 +1365,108 @@ class Phase2BSwarmRunTests(unittest.TestCase):
             self.assertEqual(len(res["subagents"]), 1)
             self.assertTrue(res["subagents"][0]["applied_to_parent"])
             self.assertEqual(len(res["collaborations"]), 1)
+
+    def test_ask_question_routing_and_streaming_thinking_breaker(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from agent_loop import WorktreeToolkit
+        from swarm_run import openai_chat
+
+        # 1) WorktreeToolkit.ask_question routing + parent->orchestrator fallback
+        seen_payloads: list[dict[str, Any]] = []
+
+        def _q_handler(payload: dict[str, Any]) -> dict[str, Any]:
+            seen_payloads.append(dict(payload))
+            return {
+                "ok": True,
+                "answered_by": "orchestrator" if payload["target"] != "user" else "user",
+                "selected": ["Use token bucket (Recommended)"],
+                "answer": "Use token bucket (Recommended)",
+                "rationale": "Smooth burst handling",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            wt.mkdir()
+            tk_root = WorktreeToolkit(worktree=wt, agent_id="coder-a", question_handler=_q_handler)
+            res_parent_fallback = tk_root.dispatch(
+                "ask_question",
+                {
+                    "question": "Which rate limiter algorithm?",
+                    "options": ["Use token bucket (Recommended)", "Fixed window"],
+                    "recommended": "Use token bucket (Recommended)",
+                    "target": "parent",
+                },
+            )
+            self.assertTrue(res_parent_fallback["ok"])
+            self.assertEqual(res_parent_fallback["target"], "orchestrator")
+            self.assertEqual(res_parent_fallback["answer"], "Use token bucket (Recommended)")
+
+            tk_child = WorktreeToolkit(
+                worktree=wt,
+                agent_id="coder-a/sub-1",
+                parent_agent_id="coder-a",
+                question_handler=_q_handler,
+                delegation_depth=1,
+            )
+            res_child = tk_child.dispatch(
+                "ask_question",
+                {
+                    "question": "Return typed dataclasses or raw dicts?",
+                    "options": ["Typed dataclasses", "Raw dicts"],
+                    "target": "parent",
+                },
+            )
+            self.assertTrue(res_child["ok"])
+            self.assertEqual(seen_payloads[-1]["target"], "parent")
+            self.assertEqual(seen_payloads[-1]["parent_agent"], "coder-a")
+            self.assertEqual(len(tk_child.questions_asked), 1)
+
+        # 2) openai_chat SSE runaway thinking circuit breaker + non-thinking retry
+        calls_log: list[dict[str, Any]] = []
+
+        class _SSEHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0") or "0")).decode("utf-8"))
+                calls_log.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if len(calls_log) == 1:
+                    for i in range(6):
+                        chunk = {"choices": [{"delta": {"reasoning_content": "R" * 600}, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":900}}\n\n')
+                    self.wfile.write(b"data: [DONE]\n\n")
+                else:
+                    chunk = {"choices": [{"delta": {"content": "FINAL_CODE_OK"}, "finish_reason": "stop"}], "usage": {"prompt_tokens":150, "completion_tokens":20}}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            out = openai_chat(
+                base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                api_key="k",
+                model="m",
+                messages=[{"role": "user", "content": "Write code"}],
+                stream=True,
+                reasoning_effort="low",
+                reasoning_budget=512,
+                max_thinking_chars=1200,
+            )
+            self.assertTrue(out.get("thinking_cutoff"))
+            self.assertEqual(out["content"], "FINAL_CODE_OK")
+            self.assertEqual(len(calls_log), 2)
+            self.assertEqual(calls_log[1]["chat_template_kwargs"], {"enable_thinking": False})
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

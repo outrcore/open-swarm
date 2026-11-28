@@ -519,6 +519,38 @@ rename to open_swarm/new_name.py
         for loser in losers:
             self.assertEqual(loser["owner"], winner_owner)
 
+    def test_questions_create_list_and_answer(self) -> None:
+        q1 = self.store.create_question(
+            question_id="q-test-1",
+            run_id="run-q-1",
+            from_agent="coder-a/sub-1",
+            parent_agent="coder-a",
+            target="user",
+            question="Which cache eviction strategy should we use?",
+            options=["LRU (Recommended)", "FIFO"],
+            recommended="LRU (Recommended)",
+            is_multi_select=False,
+            allow_custom=True,
+            context="cache.py line 14",
+        )
+        self.assertEqual(q1["status"], "pending")
+        self.assertEqual(q1["parent_agent"], "coder-a")
+        pend = self.store.list_questions("run-q-1", status="pending")
+        self.assertEqual(len(pend), 1)
+        self.assertEqual(pend[0]["options"], ["LRU (Recommended)", "FIFO"])
+
+        ans = self.store.answer_question(
+            "q-test-1",
+            selected=["LRU (Recommended)"],
+            answer="LRU (Recommended)",
+            answered_by="user",
+        )
+        self.assertEqual(ans["status"], "answered")
+        self.assertEqual(ans["answered_by"], "user")
+        self.assertEqual(ans["selected"], ["LRU (Recommended)"])
+        self.assertEqual(self.store.list_questions("run-q-1", status="pending"), [])
+        self.assertEqual(len(self.store.list_questions("run-q-1", status="answered")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

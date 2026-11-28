@@ -28,7 +28,7 @@ import urllib.error
 from urllib.parse import parse_qs, urlsplit
 import urllib.request
 
-APP_VERSION = "0.5.4"
+APP_VERSION = "0.5.5"
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -385,6 +385,8 @@ class DesktopAppState:
         self._lock = threading.Lock()
         self._runs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._question_events: dict[str, threading.Event] = {}
+        self._question_results: dict[str, dict[str, Any]] = {}
         self._proxy_tokens: dict[str, dict[str, Any]] = {}
         self._listen_port: int | None = None
         self._load_saved_runs()
@@ -495,6 +497,146 @@ class DesktopAppState:
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
             return self._runs.get(run_id)
+
+    def ask_user_question(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist a pending user question for `run_id` and wait for human reply or timeout."""
+        qid = str(payload.get("question_id") or f"q-{int(time.time()*1000)%1000000}-{secrets.token_hex(2)}")
+        q_opts = [str(o) for o in (payload.get("options") or []) if str(o).strip()]
+        q_rec = str(payload.get("recommended") or "").strip()
+        timeout_s = max(0.05, float(payload.get("timeout_s") or 300.0))
+        q_record = self.continuity.create_question(
+            question_id=qid,
+            run_id=run_id,
+            from_agent=str(payload.get("from_agent") or "coder-a"),
+            target=str(payload.get("target") or "user"),
+            question=str(payload.get("question") or ""),
+            options=q_opts,
+            recommended=q_rec,
+            is_multi_select=bool(payload.get("is_multi_select", False)),
+            allow_custom=bool(payload.get("allow_custom", True)),
+            context=str(payload.get("context") or ""),
+            parent_agent=str(payload.get("parent_agent") or ""),
+        )
+        ev = threading.Event()
+        with self._lock:
+            self._question_events[qid] = ev
+            cur = self._runs.get(run_id)
+            if cur is not None:
+                qs = cur.setdefault("questions", [])
+                if not any(x.get("id") == qid for x in qs):
+                    qs.append(dict(q_record))
+                live_map = cur.setdefault("agents_live", {})
+                aid = str(payload.get("from_agent") or "")
+                if aid in live_map:
+                    live_map[aid]["stage"] = "waiting_user"
+                    live_map[aid]["snippet"] = str(payload.get("question") or "")[:120]
+            cancel_ev = self._cancel_events.get(run_id)
+        if cur is not None:
+            self._save_run(cur)
+
+        deadline = time.monotonic() + timeout_s
+        answered = False
+        while time.monotonic() < deadline:
+            if ev.wait(timeout=0.25):
+                answered = True
+                break
+            if cancel_ev is not None and cancel_ev.is_set():
+                break
+
+        with self._lock:
+            res = self._question_results.pop(qid, None)
+            self._question_events.pop(qid, None)
+
+        if answered and res is not None:
+            return res
+
+        fallback_choice = q_rec or (q_opts[0] if q_opts else "Proceed with best engineering judgment.")
+        resolved_q = self.continuity.answer_question(
+            qid,
+            selected=[fallback_choice] if q_opts else [],
+            answer=fallback_choice,
+            answered_by="timeout_fallback" if not (cancel_ev and cancel_ev.is_set()) else "cancelled",
+        )
+        with self._lock:
+            cur = self._runs.get(run_id)
+            if cur is not None:
+                for idx, item in enumerate(cur.get("questions") or []):
+                    if item.get("id") == qid:
+                        cur["questions"][idx] = resolved_q
+        return {
+            "ok": True,
+            "question_id": qid,
+            "answered_by": resolved_q["answered_by"],
+            "selected": resolved_q["selected"],
+            "answer": resolved_q["answer"],
+            "rationale": "Timed out or cancelled waiting for interactive reply; selected default.",
+        }
+
+    def answer_user_question(
+        self,
+        run_id: str,
+        question_id: str,
+        *,
+        selected: list[str] | None = None,
+        answer: str = "",
+        answered_by: str = "user",
+    ) -> dict[str, Any]:
+        """Submit human reply for `question_id`, notify waiting worker thread, and post to board."""
+        updated = self.continuity.answer_question(
+            question_id,
+            selected=selected,
+            answer=answer,
+            answered_by=answered_by,
+        )
+        if str(updated.get("run_id")) != str(run_id):
+            raise KeyError(f"Question {question_id} does not belong to run {run_id}")
+        try:
+            self.continuity.post_board_message(
+                run_id=run_id,
+                from_agent=answered_by,
+                kind="DECISION",
+                body=f"Q ({updated['from_agent']}): {updated['question']} | A: {updated['answer']}",
+                to_agent=updated["from_agent"],
+            )
+        except Exception:
+            pass
+        res_payload = {
+            "ok": True,
+            "question_id": question_id,
+            "answered_by": updated["answered_by"],
+            "selected": updated["selected"],
+            "answer": updated["answer"],
+            "rationale": "Answered directly by user.",
+        }
+        ev: threading.Event | None = None
+        snap: dict[str, Any] | None = None
+        with self._lock:
+            self._question_results[question_id] = res_payload
+            ev = self._question_events.get(question_id)
+            cur = self._runs.get(run_id)
+            if cur is not None:
+                qs = cur.setdefault("questions", [])
+                replaced = False
+                for idx, item in enumerate(qs):
+                    if item.get("id") == question_id:
+                        qs[idx] = dict(updated)
+                        replaced = True
+                        break
+                if not replaced:
+                    qs.append(dict(updated))
+                cur.setdefault("events", []).append(
+                    {
+                        "ts": time.time(),
+                        "kind": "question_answered",
+                        "msg": f"{answered_by} answered {updated['from_agent']}: {updated['answer'][:100]}",
+                    }
+                )
+                snap = dict(cur)
+        if ev is not None:
+            ev.set()
+        if snap is not None:
+            self._save_run(snap)
+        return updated
 
     def start_run(
         self,
@@ -641,6 +783,7 @@ class DesktopAppState:
                 }
             ],
             "prewarm_status": "pending",
+            "questions": [],
             "metering": {},
             "applied_agents": [],
             "error": None,
@@ -723,6 +866,51 @@ class DesktopAppState:
                         should_persist = True
                     elif (time.monotonic() - last_persist[0]) >= 1.5:
                         should_persist = True
+                elif ev_kind in ("question_asked", "question_answered"):
+                    qid = str(ev.get("question_id") or "")
+                    qs = cur.setdefault("questions", [])
+                    if ev_kind == "question_asked":
+                        q_entry = {
+                            "id": qid,
+                            "run_id": run_id,
+                            "from_agent": str(ev.get("from_agent") or ""),
+                            "parent_agent": str(ev.get("parent_agent") or ""),
+                            "target": str(ev.get("target") or "auto"),
+                            "question": str(ev.get("question") or ""),
+                            "options": list(ev.get("options") or []),
+                            "recommended": str(ev.get("recommended") or ""),
+                            "is_multi_select": bool(ev.get("is_multi_select", False)),
+                            "allow_custom": bool(ev.get("allow_custom", True)),
+                            "context": str(ev.get("context") or ""),
+                            "status": "pending",
+                            "answered_by": "",
+                            "selected": [],
+                            "answer": "",
+                        }
+                        if qid and not any(x.get("id") == qid for x in qs):
+                            qs.append(q_entry)
+                        cur.setdefault("events", []).append(
+                            {
+                                "ts": ev_ts,
+                                "kind": "question_asked",
+                                "msg": f"{q_entry['from_agent']} -> {q_entry['target']}: {q_entry['question'][:90]}",
+                            }
+                        )
+                    else:
+                        for x in qs:
+                            if x.get("id") == qid:
+                                x["status"] = "answered"
+                                x["answered_by"] = str(ev.get("answered_by") or "")
+                                x["selected"] = list(ev.get("selected") or [])
+                                x["answer"] = str(ev.get("answer") or "")
+                        cur.setdefault("events", []).append(
+                            {
+                                "ts": ev_ts,
+                                "kind": "question_answered",
+                                "msg": f"{ev.get('answered_by')} answered {ev.get('from_agent')}: {str(ev.get('answer') or '')[:90]}",
+                            }
+                        )
+                    should_persist = True
                 elif ev_kind == "research_step":
                     exps = cur.setdefault("experiments", [])
                     step_rec = {
@@ -871,6 +1059,8 @@ class DesktopAppState:
                             "cancel_event": cancel_ev,
                             "llm_proxy_url": proxy_url,
                             "llm_proxy_token": proxy_tok,
+                            "user_question_handler": lambda p: self.ask_user_question(run_id, p),
+                            "goal": clean_goal,
                         }
                         for k, v in extras.items():
                             if has_varkw or k in sig.parameters:
@@ -1527,6 +1717,21 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                     },
                 )
                 return
+            if path.startswith("/api/runs/") and path.endswith("/questions"):
+                run_id = path[len("/api/runs/") : -len("/questions")].strip("/")
+                rec = state.get_run(run_id)
+                if not rec:
+                    self._send_json(404, {"error": f"run {run_id} not found"})
+                    return
+                try:
+                    db_qs = state.continuity.list_questions(run_id)
+                except Exception:
+                    db_qs = []
+                mem_qs = list(rec.get("questions") or [])
+                seen = {q.get("id") for q in db_qs if q.get("id")}
+                combined = list(db_qs) + [q for q in mem_qs if q.get("id") not in seen]
+                self._send_json(200, {"run_id": run_id, "questions": combined})
+                return
             if path.startswith("/api/runs/"):
                 run_id = path[len("/api/runs/") :].strip("/")
                 rec = state.get_run(run_id)
@@ -2005,6 +2210,32 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
+
+            if path.startswith("/api/runs/") and "/questions/" in path and path.endswith("/answer"):
+                inner = path[len("/api/runs/") : -len("/answer")].strip("/")
+                parts = inner.split("/questions/")
+                if len(parts) == 2 and parts[0] and parts[1]:
+                    run_id, qid = parts[0].strip("/"), parts[1].strip("/")
+                    try:
+                        raw_sel = body.get("selected")
+                        sel_list = (
+                            [str(s) for s in raw_sel if str(s).strip()]
+                            if isinstance(raw_sel, list)
+                            else ([str(raw_sel)] if raw_sel else [])
+                        )
+                        out = state.answer_user_question(
+                            run_id,
+                            qid,
+                            selected=sel_list,
+                            answer=str(body.get("answer") or ""),
+                            answered_by=str(body.get("answered_by") or "user"),
+                        )
+                        self._send_json(200, {"ok": True, "question": out})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
 
             if path.startswith("/api/runs/") and path.endswith("/cancel"):
                 run_id = path[len("/api/runs/") : -len("/cancel")].strip("/")

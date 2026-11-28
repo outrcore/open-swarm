@@ -62,9 +62,16 @@ class _MockOpenAIBackend(BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
 
-def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
+def _http_json(
+    url: str,
+    method: str = "GET",
+    payload: dict | None = None,
+    headers: dict | None = None,
+) -> tuple[int, dict]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    if headers:
+        hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     with urllib.request.urlopen(req, timeout=5.0) as resp:
         return int(resp.status), json.loads(resp.read().decode("utf-8"))
@@ -821,7 +828,7 @@ class DesktopServerTests(unittest.TestCase):
         self.assertIn('name="open-swarm-csrf"', html)
         st_cfg, cfg = _http_json(f"{self.base}/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertEqual(cfg["version"], "0.5.4")
+        self.assertEqual(cfg["version"], "0.5.5")
         csrf_tok = cfg["csrf_token"]
 
         # 2) Bad Host, bad Origin, and browser Origin without X-OpenSwarm-CSRF are blocked (403)
@@ -992,7 +999,7 @@ class DesktopServerTests(unittest.TestCase):
         self.state._save_run(rec_secret)
         st_exp, exp = _http_json(f"{self.base}/api/runs/gate-run-1/export")
         self.assertEqual(st_exp, 200)
-        self.assertEqual(exp["version"], "0.5.4")
+        self.assertEqual(exp["version"], "0.5.5")
         self.assertEqual(exp["summary_metrics"]["total_turns"], 4)
         self.assertEqual(exp["summary_metrics"]["total_tool_calls"], 9)
         self.assertEqual(exp["summary_metrics"]["tool_histogram"]["run_command"], 4)
@@ -1002,7 +1009,7 @@ class DesktopServerTests(unittest.TestCase):
     def test_v054_config_and_reasoning_effort_run(self) -> None:
         st_cfg, cfg = _http_json(f"{self.base}/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertEqual(cfg["version"], "0.5.4")
+        self.assertEqual(cfg["version"], "0.5.5")
         self.assertEqual(cfg["reasoning_effort_levels"], ["auto", "off", "low", "medium", "high", "xhigh"])
 
         st_run, rec = _http_json(
@@ -1020,6 +1027,67 @@ class DesktopServerTests(unittest.TestCase):
         self.assertEqual(st_run, 202)
         self.assertEqual(rec["reasoning_effort"], "high")
         self.assertFalse(rec["auto_escalate_reasoning"])
+
+    def test_v055_interactive_agent_questions_endpoints_and_blocking_reply(self) -> None:
+        run_id = "q-run-v055"
+        self.state._save_run(
+            {
+                "run_id": run_id,
+                "status": "running",
+                "repo": str(self.repo_dir),
+                "agents_live": {"coder-a": {"agent_id": "coder-a", "ticket": "T1", "stage": "coding"}},
+                "questions": [],
+                "events": [],
+                "results": [],
+                "applied_agents": [],
+            }
+        )
+        ans_box: dict[str, Any] = {}
+
+        def _worker_ask() -> None:
+            ans_box["res"] = self.state.ask_user_question(
+                run_id,
+                {
+                    "question_id": "q-live-1",
+                    "from_agent": "coder-a",
+                    "target": "user",
+                    "question": "Pick persistence format?",
+                    "options": ["JSONL (Recommended)", "SQLite"],
+                    "recommended": "JSONL (Recommended)",
+                    "timeout_s": 5.0,
+                },
+            )
+
+        t = threading.Thread(target=_worker_ask, daemon=True)
+        t.start()
+
+        found = []
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st_q, q_data = _http_json(f"{self.base}/api/runs/{run_id}/questions")
+            self.assertEqual(st_q, 200)
+            if q_data.get("questions"):
+                found = q_data["questions"]
+                break
+            time.sleep(0.03)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["status"], "pending")
+
+        _, cfg = _http_json(f"{self.base}/api/config")
+        csrf_tok = cfg["csrf_token"]
+        st_post, post_out = _http_json(
+            f"{self.base}/api/runs/{run_id}/questions/q-live-1/answer",
+            method="POST",
+            payload={"selected": ["SQLite"], "answer": "SQLite"},
+            headers={"Origin": self.base, "X-OpenSwarm-CSRF": csrf_tok},
+        )
+        self.assertEqual(st_post, 200)
+        self.assertEqual(post_out["question"]["status"], "answered")
+
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(ans_box["res"]["selected"], ["SQLite"])
+        self.assertEqual(ans_box["res"]["answer"], "SQLite")
 
 
 if __name__ == "__main__":

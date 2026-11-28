@@ -177,6 +177,16 @@
   .node-card.active { border-color: rgba(0, 113, 227, 0.45); }
   .node-card.passed { border-color: rgba(36, 138, 61, 0.35); }
   .node-card.failed { border-color: rgba(217, 56, 41, 0.35); }
+  .q-card {
+    margin: 12px 0; background: var(--surface); border: 1.5px solid rgba(178, 94, 0, 0.55);
+    border-radius: 14px; padding: 13px 15px; box-shadow: var(--shadow-sm);
+  }
+  .q-opt-btn {
+    text-align: left; padding: 7px 12px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--text); font-size: 12.5px; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .q-opt-btn:hover { border-color: var(--blue); background: var(--blue-soft); }
   .node-top { display: flex; align-items: center; gap: 7px; }
   .badge {
     font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
@@ -524,6 +534,7 @@ const STAGE_LABEL = {
   thinking: "Thinking",
   coding: "Writing",
   testing: "Testing",
+  waiting_user: "Needs Input",
   evaluating: "Benchmarking",
   repairing: "Self-Fixing",
   reviewing: "Reviewing",
@@ -1000,6 +1011,34 @@ async function postHumanBoardNote(runId) {
   }
 }
 
+async function answerAgentQuestion(qid, selectedArr, customText = "") {
+  if (!activeRunId || !qid) return;
+  const sel = Array.isArray(selectedArr) ? selectedArr.filter(Boolean) : [];
+  const txt = String(customText || "").trim() || sel.join(", ");
+  if (!sel.length && !txt) return showToast("Select an option or type a reply first.", true);
+  try {
+    await api(`/api/runs/${encodeURIComponent(activeRunId)}/questions/${encodeURIComponent(qid)}/answer`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ selected: sel, answer: txt, answered_by: "user" })
+    });
+    const rec = await api(`/api/runs/${encodeURIComponent(activeRunId)}`);
+    renderRun(rec);
+    showToast("Reply sent to agent.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function submitMultiAgentQuestion(qid) {
+  const boxes = Array.from(document.querySelectorAll(`input[name="qMulti-${qid}"]:checked`));
+  const selected = boxes.map(b => b.value);
+  const custEl = document.getElementById(`qCustom-${qid}`);
+  const cust = custEl ? custEl.value.trim() : "";
+  if (cust) selected.push(cust);
+  return answerAgentQuestion(qid, selected, cust || selected.join(", "));
+}
+
 function formatDiff(diff) {
   if (!diff || !diff.trim()) return `<span style="color:var(--muted);">(No changes)</span>`;
   return escapeHtml(diff).split("\n").map(line => {
@@ -1165,6 +1204,55 @@ function renderRun(rec) {
       </div>`;
   })();
 
+  const questionsHtml = (() => {
+    const qs = rec.questions || [];
+    const pending = qs.filter(q => q.status === "pending");
+    const answered = qs.filter(q => q.status !== "pending");
+    if (!pending.length && !answered.length) return "";
+    const pendHtml = pending.map(q => {
+      const qid = escapeHtml(q.id);
+      const opts = q.options || [];
+      const recOpt = q.recommended || "";
+      const optsHtml = q.is_multi_select
+        ? opts.map((o, idx) => `
+            <label style="display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;font-size:12.5px;cursor:pointer;">
+              <input type="checkbox" name="qMulti-${qid}" value="${escapeHtml(o)}" />
+              <span>${idx + 1}. ${escapeHtml(o)}</span>
+              ${recOpt && o === recOpt ? `<span class="badge ok">Recommended</span>` : ""}
+            </label>`).join("")
+        : opts.map((o, idx) => `
+            <button class="q-opt-btn" data-opt="${escapeHtml(o)}" onclick="answerAgentQuestion('${qid}', [this.dataset.opt], this.dataset.opt)">
+              <b>${idx + 1}.</b> ${escapeHtml(o)}
+              ${recOpt && o === recOpt ? `<span class="badge ok" style="margin-left:6px;">Recommended</span>` : ""}
+            </button>`).join("");
+      const customHtml = q.allow_custom !== false ? `
+        <div style="display:flex;gap:6px;margin-top:8px;">
+          <input id="qCustom-${qid}" placeholder="Custom answer or instruction…" style="flex:1;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:5px 9px;font-size:12px;" />
+          ${q.is_multi_select
+            ? `<button class="primary" onclick="submitMultiAgentQuestion('${qid}')">Submit Selected</button>`
+            : `<button class="primary" onclick="answerAgentQuestion('${qid}', [], document.getElementById('qCustom-${qid}').value)">Reply</button>`}
+        </div>` : (q.is_multi_select ? `<div style="margin-top:8px;"><button class="primary" onclick="submitMultiAgentQuestion('${qid}')">Submit Selected</button></div>` : "");
+      return `
+        <div class="q-card">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+            <span class="badge warn">Question</span>
+            <b>${escapeHtml(q.from_agent)}</b>
+            <span style="color:var(--muted);font-size:12px;">→ ${escapeHtml(q.target || 'user')}</span>
+          </div>
+          <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">${escapeHtml(q.question)}</div>
+          ${q.context ? `<div style="font-size:12px;color:var(--muted);margin-bottom:8px;white-space:pre-wrap;">${escapeHtml(q.context)}</div>` : ""}
+          <div style="display:flex;flex-direction:column;gap:6px;">${optsHtml}</div>
+          ${customHtml}
+        </div>`;
+    }).join("");
+    const ansHtml = answered.length ? `
+      <details style="margin:8px 0 4px;font-size:12px;color:var(--muted);">
+        <summary style="cursor:pointer;">Agent Q&amp;A Log (${answered.length} resolved)</summary>
+        ${answered.map(q => `<div style="padding:5px 8px;margin-top:4px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);"><b>${escapeHtml(q.from_agent)} → ${escapeHtml(q.answered_by || q.target)}:</b> ${escapeHtml(q.question)}<br/><span style="color:var(--green);">Answer: ${escapeHtml(q.answer)}</span></div>`).join("")}
+      </details>` : "";
+    return pendHtml + ansHtml;
+  })();
+
   stageEl.innerHTML = `
     <div class="hub-card">
       <span class="dot ${rec.status === 'completed' ? 'ok' : (rec.status === 'error' || rec.status === 'cancelled' ? 'err' : 'live')}"></span>
@@ -1175,13 +1263,14 @@ function renderRun(rec) {
       ${rec.status === 'running' ? `<button class="ghost danger-txt" style="padding:3px 9px;" onclick="cancelRun('${escapeHtml(rec.run_id)}')">Cancel</button>` : ""}
       <span class="badge ${rec.status === 'completed' ? 'ok' : (rec.status === 'error' || rec.status === 'cancelled' ? 'fail' : 'live')}">${escapeHtml(rec.status)}</span>
     </div>
+    ${questionsHtml}
     ${svg}
     <div class="nodes-grid">
       ${nodes.map(n => {
         const st = n.stage || "queued";
-        const isLive = ["queued", "planning", "worktree", "thinking", "coding", "testing", "repairing", "reviewing"].includes(st);
+        const isLive = ["queued", "planning", "worktree", "thinking", "coding", "testing", "waiting_user", "repairing", "reviewing"].includes(st);
         const cls = st === "passed" ? "passed" : (st === "failed" ? "failed" : (isLive ? "active" : ""));
-        const bCls = st === "passed" ? "ok" : (st === "failed" ? "fail" : (st === "repairing" ? "warn" : "live"));
+        const bCls = st === "passed" ? "ok" : (st === "failed" ? "fail" : (st === "repairing" || st === "waiting_user" ? "warn" : "live"));
         return `
           <div class="node-card ${cls}">
             <div class="node-top">

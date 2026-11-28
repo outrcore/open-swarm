@@ -255,6 +255,29 @@ class ContinuityStore:
                         expires_at REAL NOT NULL,
                         PRIMARY KEY (run_id, rel_path)
                     );
+
+                    CREATE TABLE IF NOT EXISTS questions (
+                        id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        from_agent TEXT NOT NULL,
+                        parent_agent TEXT NOT NULL DEFAULT '',
+                        target TEXT NOT NULL,
+                        question TEXT NOT NULL,
+                        options_json TEXT NOT NULL DEFAULT '[]',
+                        recommended TEXT NOT NULL DEFAULT '',
+                        is_multi_select INTEGER NOT NULL DEFAULT 0,
+                        allow_custom INTEGER NOT NULL DEFAULT 1,
+                        context TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        answered_by TEXT NOT NULL DEFAULT '',
+                        selected_json TEXT NOT NULL DEFAULT '[]',
+                        answer TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        answered_at REAL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_questions_run_created
+                        ON questions (run_id, created_at ASC);
                     """
                 )
         finally:
@@ -984,5 +1007,151 @@ class ContinuityStore:
                 }
                 for row in rows
             ]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row_to_question(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "run_id": row["run_id"],
+            "from_agent": row["from_agent"],
+            "parent_agent": row["parent_agent"],
+            "target": row["target"],
+            "question": row["question"],
+            "options": json.loads(row["options_json"] or "[]"),
+            "recommended": row["recommended"],
+            "is_multi_select": bool(row["is_multi_select"]),
+            "allow_custom": bool(row["allow_custom"]),
+            "context": row["context"],
+            "status": row["status"],
+            "answered_by": row["answered_by"],
+            "selected": json.loads(row["selected_json"] or "[]"),
+            "answer": row["answer"],
+            "created_at": float(row["created_at"]),
+            "answered_at": float(row["answered_at"]) if row["answered_at"] is not None else None,
+        }
+
+    def create_question(
+        self,
+        *,
+        question_id: str,
+        run_id: str,
+        from_agent: str,
+        target: str,
+        question: str,
+        options: list[str] | None = None,
+        recommended: str = "",
+        is_multi_select: bool = False,
+        allow_custom: bool = True,
+        context: str = "",
+        parent_agent: str = "",
+    ) -> dict[str, Any]:
+        """Persist a new upward question raised by an agent during a swarm run."""
+        _require_non_empty(question_id, "question_id")
+        _require_non_empty(run_id, "run_id")
+        _require_non_empty(from_agent, "from_agent")
+        _require_non_empty(target, "target")
+        _require_non_empty(question, "question")
+        now = time.time()
+        clean_opts = [str(o) for o in (options or []) if str(o).strip()]
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO questions (
+                        id, run_id, from_agent, parent_agent, target, question,
+                        options_json, recommended, is_multi_select, allow_custom,
+                        context, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (
+                        question_id,
+                        run_id,
+                        from_agent,
+                        str(parent_agent or ""),
+                        target,
+                        question,
+                        json.dumps(clean_opts),
+                        str(recommended or ""),
+                        1 if is_multi_select else 0,
+                        1 if allow_custom else 0,
+                        str(context or ""),
+                        now,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
+            return self._row_to_question(row)
+        finally:
+            conn.close()
+
+    def answer_question(
+        self,
+        question_id: str,
+        *,
+        selected: list[str] | None = None,
+        answer: str = "",
+        answered_by: str = "user",
+    ) -> dict[str, Any]:
+        """Resolve an existing question with selected option(s) and/or custom text answer."""
+        _require_non_empty(question_id, "question_id")
+        now = time.time()
+        clean_selected = [str(s) for s in (selected or []) if str(s).strip()]
+        clean_answer = str(answer or "").strip()
+        if not clean_answer and clean_selected:
+            clean_answer = ", ".join(clean_selected)
+        conn = self._connect()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE questions
+                    SET status = 'answered',
+                        answered_by = ?,
+                        selected_json = ?,
+                        answer = ?,
+                        answered_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(answered_by or "user"),
+                        json.dumps(clean_selected),
+                        clean_answer,
+                        now,
+                        question_id,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    raise KeyError(f"Question {question_id!r} not found")
+            row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
+            return self._row_to_question(row)
+        finally:
+            conn.close()
+
+    def get_question(self, question_id: str) -> dict[str, Any] | None:
+        _require_non_empty(question_id, "question_id")
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
+            return self._row_to_question(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_questions(self, run_id: str, status: str | None = None) -> list[dict[str, Any]]:
+        """List questions for *run_id* ordered chronologically."""
+        _require_non_empty(run_id, "run_id")
+        clauses = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM questions WHERE {' AND '.join(clauses)} ORDER BY created_at ASC",
+                params,
+            ).fetchall()
+            return [self._row_to_question(r) for r in rows]
         finally:
             conn.close()

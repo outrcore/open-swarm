@@ -7,7 +7,7 @@ Pure Python 3 stdlib (+ sibling `swarm_run` and `metering`) module providing:
   macOS Seatbelt / Linux bwrap OS-level sandboxing), background process, board, note, and finish tools
   with harness-enforced `readonly_paths`, symlink/traversal protection, inline syntax diagnostics,
   closest-match edit hints, and `__pycache__` purging.
-- `TOOLS_SCHEMA`: OpenAI chat-completion tool schema list for all 15 tools.
+- `TOOLS_SCHEMA`: OpenAI chat-completion tool schema list for all 20 tools.
 - `run_agent_loop`: multi-turn agent loop supporting native `tool_calls`, HTTP 400/422 fallback
   to fenced ```` ```tool ```` / ```` ```json ```` blocks, legacy ```` ```file:rel/path``` ```` blocks,
   KV-cache-preserving context compaction, `RunMeter` telemetry, and progress callbacks.
@@ -92,7 +92,7 @@ _FALLBACK_TOOL_INSTRUCTIONS = (
     "```\n"
     "Available tools: read_file, search_code, list_dir, edit_file, write_file, run_command, "
     "start_bg_cmd, poll_bg_cmd, stop_bg_cmd, git_diff, post_board, read_board, claim_file, "
-    "list_team, spawn_subagent, request_collaborator, set_reasoning_effort, write_note, finish.\n"
+    "list_team, spawn_subagent, request_collaborator, set_reasoning_effort, ask_question, write_note, finish.\n"
     "Call `finish` with a concise summary when done."
 )
 
@@ -361,6 +361,36 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ask_question",
+            "description": "Ask a structured multiple-choice question to your parent agent, the swarm orchestrator, or the human user when blocked on an ambiguous design decision or preference.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "Clear, concise question needing a decision."},
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "2-5 concrete answer options (put the recommended option first).",
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["auto", "parent", "orchestrator", "user"],
+                        "description": "Who should answer: 'parent' (supervising agent), 'orchestrator' (coordinator), 'user' (human interactive prompt), or 'auto' (orchestrator, escalating to human only if needed).",
+                        "default": "auto",
+                    },
+                    "recommended": {"type": "string", "description": "Optional recommended option string.", "default": ""},
+                    "context": {"type": "string", "description": "Brief relevant facts, trade-offs, or file paths.", "default": ""},
+                    "is_multi_select": {"type": "boolean", "description": "True if multiple options can be selected.", "default": False},
+                    "allow_custom": {"type": "boolean", "description": "True if a custom free-text reply is accepted.", "default": True},
+                    "timeout_s": {"type": "number", "description": "Max seconds to wait for a human response before falling back cleanly.", "default": 300},
+                },
+                "required": ["question"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_note",
             "description": "Append a timestamped Markdown section to the agent's continuity note file.",
             "parameters": {
@@ -549,9 +579,13 @@ class WorktreeToolkit:
         reasoning_effort: str = "off",
         reasoning_budget: int = 0,
         on_reasoning_change: Callable[[str, int, str], None] | None = None,
+        question_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        parent_agent_id: str = "",
     ) -> None:
         self.worktree = Path(worktree).resolve()
         self.agent_id = _sanitize_agent_id(agent_id)
+        self.parent_agent_id = str(parent_agent_id or "").strip()
+        self.question_handler = question_handler
         self.max_cmd_timeout_s = max(1, int(max_cmd_timeout_s))
         norm_mode = str(sandbox_mode or "auto").strip().lower()
         if norm_mode not in ("auto", "strict", "off"):
@@ -572,6 +606,7 @@ class WorktreeToolkit:
         self.on_reasoning_change = on_reasoning_change
         self.hired_subagents: list[dict[str, Any]] = []
         self.collaborations: list[dict[str, Any]] = []
+        self.questions_asked: list[dict[str, Any]] = []
         self.reasoning_history: list[str] = [self.reasoning_effort]
         norms: list[str] = []
         for entry in readonly_paths:
@@ -1726,6 +1761,95 @@ class WorktreeToolkit:
             "reason": clean_reason,
         }
 
+    def ask_question(
+        self,
+        question: str,
+        options: Sequence[str] | None = None,
+        target: str = "auto",
+        recommended: str = "",
+        context: str = "",
+        is_multi_select: bool = False,
+        allow_custom: bool = True,
+        timeout_s: float = 300.0,
+    ) -> dict[str, Any]:
+        """Ask a structured question to the parent agent, orchestrator, or human user."""
+        q_text = scrub_secrets(str(question or "").strip())
+        if not q_text:
+            return {"ok": False, "error": "question must be a non-empty string."}
+
+        clean_opts = [scrub_secrets(str(o).strip()) for o in (options or []) if str(o).strip()]
+        clean_rec = scrub_secrets(str(recommended or "").strip())
+        clean_ctx = scrub_secrets(str(context or "").strip())[:3000]
+        raw_target = str(target or "auto").strip().lower()
+        norm_target = raw_target if raw_target in ("auto", "parent", "orchestrator", "user") else "auto"
+        effective_target = norm_target
+        if norm_target == "parent" and not self.parent_agent_id:
+            effective_target = "orchestrator"
+
+        payload: dict[str, Any] = {
+            "from_agent": self.agent_id,
+            "parent_agent": self.parent_agent_id,
+            "target": effective_target,
+            "requested_target": norm_target,
+            "question": q_text,
+            "options": clean_opts,
+            "recommended": clean_rec,
+            "context": clean_ctx,
+            "is_multi_select": bool(is_multi_select),
+            "allow_custom": bool(allow_custom),
+            "timeout_s": max(0.05, float(timeout_s or 300.0)),
+            "delegation_depth": self.delegation_depth,
+        }
+
+        if self.question_handler is not None:
+            try:
+                res = dict(self.question_handler(payload) or {})
+            except Exception as exc:
+                res = {"ok": False, "error": scrub_secrets(f"question_handler failed: {type(exc).__name__}: {exc}")}
+        else:
+            fallback_opt = clean_rec or (clean_opts[0] if clean_opts else "Proceed with recommended engineering default.")
+            res = {
+                "ok": True,
+                "answered_by": "fallback",
+                "selected": [fallback_opt] if clean_opts else [],
+                "answer": fallback_opt,
+                "rationale": "Standalone mode (no question_handler attached); selected default.",
+            }
+
+        selected = list(res.get("selected") or [])
+        answer = scrub_secrets(str(res.get("answer") or "").strip())
+        if not answer and selected:
+            answer = ", ".join(str(s) for s in selected)
+        answered_by = str(res.get("answered_by") or effective_target)
+        record = {
+            "question": q_text,
+            "options": clean_opts,
+            "target": effective_target,
+            "answered_by": answered_by,
+            "selected": selected,
+            "answer": answer,
+            "rationale": scrub_secrets(str(res.get("rationale") or "").strip()),
+        }
+        self.questions_asked.append(record)
+
+        if self.board_store is not None or self.board_callback is not None:
+            self.post_board(
+                "DECISION",
+                f"Q ({self.agent_id} -> {effective_target}): {q_text} | A ({answered_by}): {answer}",
+            )
+
+        out = {
+            "ok": bool(res.get("ok", True)),
+            "target": effective_target,
+            "answered_by": answered_by,
+            "selected": selected,
+            "answer": answer,
+            "rationale": record["rationale"],
+        }
+        if res.get("error"):
+            out["error"] = scrub_secrets(str(res["error"]))
+        return out
+
     def _apply_safe_child_diff(self, diff_text: str, candidate_paths: Sequence[str] = ()) -> tuple[bool, list[str], str]:
         paths_to_check: list[str] = [str(p).strip() for p in candidate_paths if str(p).strip()]
         for ln in (diff_text or "").splitlines():
@@ -2099,6 +2223,17 @@ class WorktreeToolkit:
                     effort=parsed["effort"],
                     reason=parsed.get("reason", ""),
                 )
+            if name == "ask_question":
+                return self.ask_question(
+                    question=parsed["question"],
+                    options=parsed.get("options"),
+                    target=parsed.get("target", "auto"),
+                    recommended=parsed.get("recommended", ""),
+                    context=parsed.get("context", ""),
+                    is_multi_select=bool(parsed.get("is_multi_select", False)),
+                    allow_custom=bool(parsed.get("allow_custom", True)),
+                    timeout_s=float(parsed.get("timeout_s", 300.0)),
+                )
             if name == "write_note":
                 return self.write_note(
                     title=parsed["title"],
@@ -2167,11 +2302,19 @@ def _openai_chat_turn(
     stream: bool = True,
     reasoning_effort: str | None = None,
     reasoning_budget: int | None = None,
+    max_thinking_chars: int | None = None,
+    allow_thinking_cutoff_retry: bool = True,
     on_delta: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     from swarm_run import build_reasoning_payload_fields
 
     url = _chat_completions_url(base_url)
+    eff_max_think_chars = 0
+    if max_thinking_chars is not None:
+        eff_max_think_chars = max(0, int(max_thinking_chars))
+    elif stream and reasoning_budget is not None and int(reasoning_budget) > 0:
+        eff_max_think_chars = max(int(reasoning_budget) * 5, 2400)
+
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -2203,6 +2346,7 @@ def _openai_chat_turn(
     tool_call_map: dict[int, dict[str, Any]] = {}
     raw_tool_calls: list[dict[str, Any]] = []
     state: dict[str, Any] = {"usage": {}, "timings": {}, "t_first_tok": None}
+    thinking_cutoff_triggered = False
 
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -2221,6 +2365,11 @@ def _openai_chat_turn(
                 now = time.monotonic()
                 _parse_sse_chunk(chunk, content_chunks, reasoning_chunks, state, now, on_delta=on_delta)
                 _accumulate_sse_tool_calls(chunk, tool_call_map, state, now)
+                if eff_max_think_chars > 0 and not content_chunks and not tool_call_map:
+                    cur_r_chars = sum(len(x) for x in reasoning_chunks)
+                    if cur_r_chars >= eff_max_think_chars:
+                        thinking_cutoff_triggered = True
+                        break
         else:
             raw_text = resp.read().decode("utf-8", errors="replace").strip()
             if raw_text.startswith("data:"):
@@ -2257,6 +2406,55 @@ def _openai_chat_turn(
     t_end = time.monotonic()
     elapsed_s = max(0.001, t_end - t0)
     reasoning_content = "".join(reasoning_chunks)
+    if thinking_cutoff_triggered and allow_thinking_cutoff_retry and not content_chunks and not raw_tool_calls:
+        usage_p1 = state["usage"]
+        p1_prompt = int(usage_p1.get("prompt_tokens") or 0)
+        p1_cached = int((usage_p1.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        p1_comp = int(usage_p1.get("completion_tokens") or (len(reasoning_content) // 4))
+        digest = reasoning_content[-1200:]
+        bridge_msgs = list(messages) + [
+            {
+                "role": "assistant",
+                "content": f"[Thinking budget reached ({len(reasoning_content)} chars). Prior analysis tail:]\n{digest}",
+            },
+            {
+                "role": "user",
+                "content": "Thinking budget reached. Now invoke the next tool or return your final response directly without further thinking.",
+            },
+        ]
+        retry_resp = _openai_chat_turn(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            messages=bridge_msgs,
+            tools=tools,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout_s=timeout_s,
+            stream=stream,
+            reasoning_effort="off",
+            reasoning_budget=0,
+            max_thinking_chars=0,
+            allow_thinking_cutoff_retry=False,
+            on_delta=on_delta,
+        )
+        tot_prompt = p1_prompt + int(retry_resp.get("prompt_tokens") or 0)
+        tot_cached = p1_cached + int(retry_resp.get("cached_tokens") or 0)
+        tot_comp = p1_comp + int(retry_resp.get("completion_tokens") or 0)
+        tot_gen_s = max(0.001, elapsed_s + float(retry_resp.get("gen_s") or 0.0))
+        return {
+            "content": str(retry_resp.get("content") or ""),
+            "reasoning_content": reasoning_content,
+            "tool_calls": list(retry_resp.get("tool_calls") or []),
+            "prompt_tokens": tot_prompt,
+            "cached_tokens": tot_cached,
+            "completion_tokens": tot_comp,
+            "gen_s": tot_gen_s,
+            "tok_s": round(tot_comp / tot_gen_s, 2),
+            "ttft_ms": retry_resp.get("ttft_ms"),
+            "wall_s": elapsed_s + float(retry_resp.get("wall_s") or 0.0),
+        }
+
     content = "".join(content_chunks)
     if not content and not raw_tool_calls:
         content = reasoning_content
@@ -2534,6 +2732,8 @@ def run_agent_loop(
     delegation_depth: int = 0,
     max_delegation_depth: int = 2,
     max_subagents: int = 3,
+    question_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    parent_agent_id: str = "",
 ) -> dict[str, Any]:
     """Execute a multi-turn tool-calling agent loop inside a confined git worktree."""
     from orchestrator import REASONING_BUDGET_TOKENS, normalize_reasoning_effort
@@ -2564,6 +2764,8 @@ def run_agent_loop(
         max_subagents=max_subagents,
         reasoning_effort=init_effort,
         reasoning_budget=init_budget,
+        question_handler=question_handler,
+        parent_agent_id=parent_agent_id,
     )
     env_header = _build_turn0_env_header(worktree, device_name=device_name, sandbox_mode=toolkit.sandbox_mode)
     turn0_user = f"{env_header}\n\n{user_prompt}" if user_prompt else env_header
@@ -2827,6 +3029,7 @@ def run_agent_loop(
         "reasoning_history": list(toolkit.reasoning_history),
         "subagents": list(toolkit.hired_subagents),
         "collaborations": list(toolkit.collaborations),
+        "questions_asked": list(toolkit.questions_asked),
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "completion_tokens": completion_tokens,

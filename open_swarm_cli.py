@@ -30,7 +30,7 @@ SWARM_DIR = Path(__file__).resolve().parent
 if str(SWARM_DIR) not in sys.path:
     sys.path.insert(0, str(SWARM_DIR))
 
-CLI_VERSION = "0.5.4"
+CLI_VERSION = "0.5.5"
 
 
 def _default_state_dir() -> Path:
@@ -372,6 +372,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=("auto", "off", "low", "medium", "high", "xhigh"),
         help="Dynamic reasoning/thinking effort per worker (default: auto).",
     )
+    p_run.add_argument(
+        "--interactive-questions",
+        action="store_true",
+        help="Prompt in terminal when an agent asks target='user' a question.",
+    )
     p_run.add_argument("--out", default="")
 
     args = ap.parse_args(argv)
@@ -451,6 +456,33 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "run":
         from swarm_run import run_swarm
 
+        def _cli_question_handler(payload: dict[str, Any]) -> dict[str, Any]:
+            opts = [str(o) for o in (payload.get("options") or []) if str(o).strip()]
+            rec_opt = str(payload.get("recommended") or "").strip()
+            fallback = rec_opt or (opts[0] if opts else "Proceed with recommended engineering default.")
+            if not getattr(args, "interactive_questions", False) or not sys.stdin.isatty():
+                return {
+                    "ok": True,
+                    "answered_by": "cli_auto",
+                    "selected": [fallback] if opts else [],
+                    "answer": fallback,
+                }
+            print(f"\n[Agent Question from {payload.get('from_agent')}] {payload.get('question')}", file=sys.stderr)
+            if payload.get("context"):
+                print(f"Context: {payload['context']}", file=sys.stderr)
+            for idx, opt in enumerate(opts, 1):
+                mark = " (Recommended)" if rec_opt and opt == rec_opt else ""
+                print(f"  {idx}. {opt}{mark}", file=sys.stderr)
+            try:
+                raw = input("Reply (number or text, Enter for default): ").strip()
+            except EOFError:
+                raw = ""
+            if raw.isdigit() and 1 <= int(raw) <= len(opts):
+                chosen = opts[int(raw) - 1]
+                return {"ok": True, "answered_by": "cli_user", "selected": [chosen], "answer": chosen}
+            ans = raw or fallback
+            return {"ok": True, "answered_by": "cli_user", "selected": [ans] if ans in opts else [], "answer": ans}
+
         tasks = json.loads(Path(args.tasks_json).read_text(encoding="utf-8"))
         rec = run_swarm(
             repo=Path(args.repo),
@@ -460,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
             api_key=args.api_key,
             spend_cap_usd=args.spend_cap_usd,
             reasoning_effort=args.reasoning_effort,
+            user_question_handler=_cli_question_handler,
         )
         txt = json.dumps(rec, indent=2)
         if args.out:

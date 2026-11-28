@@ -366,13 +366,18 @@ def _format_wave_context(
         summary = str(res.get("summary") or res.get("output") or "").strip()
         written = res.get("written_files") or []
         tests_ok = res.get("tests_ok")
+        stage = str(res.get("stage") or "").strip().lower()
+        failed_upstream = (tests_ok is False) or (stage == "failed")
 
         is_contract = phase == "contract" or bool(contract)
         if is_contract:
             has_contract = True
-        prefix = "[CONTRACT] " if is_contract else ""
+        prefix = "[UPSTREAM FAILED] " if failed_upstream else ("[CONTRACT] " if is_contract else "")
         header = f"- {prefix}{tid}" + (f" ({title})" if title else "")
         details: list[str] = []
+        if failed_upstream:
+            err_msg = str(res.get("error") or res.get("test_output") or "verification failed").strip()
+            details.append(f"error: {err_msg[:300]}")
         if contract:
             details.append(f"CONTRACT: {contract}")
         if summary:
@@ -487,6 +492,7 @@ def run_dag_waves(
     wave_records: list[dict[str, Any]] = []
     all_results: list[dict[str, Any]] = []
     context_parts: list[str] = []
+    failed_task_ids: set[str] = set()
 
     for wave_idx, wave_tasks in enumerate(waves):
         if cancel_event is not None and cancel_event.is_set():
@@ -497,10 +503,29 @@ def run_dag_waves(
                 "context": "\n\n".join(context_parts),
             }
 
+        failed_deps: list[dict[str, Any]] = []
+        for t in wave_tasks:
+            raw_deps = t.get("depends_on") or []
+            if isinstance(raw_deps, str):
+                raw_deps = [raw_deps]
+            bad = [str(d) for d in raw_deps if str(d) in failed_task_ids]
+            if bad:
+                failed_deps.append({"task_id": t["id"], "failed_depends_on": bad})
+
         context_str = "\n\n".join(context_parts)
         raw_results = execute_wave_fn(wave_idx, wave_tasks, context_str)
         wave_results = list(raw_results) if raw_results is not None else []
         all_results.extend(wave_results)
+
+        for idx, res in enumerate(wave_results):
+            if not isinstance(res, dict):
+                continue
+            tid = str(res.get("id") or res.get("task_id") or "")
+            if not tid and idx < len(wave_tasks):
+                tid = str(wave_tasks[idx].get("id") or "")
+            st = str(res.get("stage") or "").strip().lower()
+            if tid and (res.get("tests_ok") is False or st == "failed"):
+                failed_task_ids.add(tid)
 
         wave_summary = _format_wave_context(wave_idx, wave_tasks, wave_results)
         if wave_summary:
@@ -512,6 +537,7 @@ def run_dag_waves(
                 "task_ids": [t["id"] for t in wave_tasks],
                 "tasks": wave_tasks,
                 "results": wave_results,
+                "failed_dependencies": failed_deps,
                 "summary": wave_summary,
             }
         )
@@ -1270,3 +1296,141 @@ def run_tournament(
         "judge_model": effective_judge_model,
     }
     return receipt
+
+
+def answer_agent_question(
+    *,
+    question: str,
+    options: list[str] | None = None,
+    context: str = "",
+    from_agent: str = "coder-a",
+    target: str = "orchestrator",
+    goal: str = "",
+    board_context: str = "",
+    recommended: str = "",
+    allow_custom: bool = True,
+    is_multi_select: bool = False,
+    llm_chat_fn: Callable[..., dict[str, Any]] | None = None,
+    base_url: str = "",
+    api_key: str = "",
+    model: str = "",
+    reasoning_effort: str = "medium",
+) -> dict[str, Any]:
+    """Resolve an upward agent question at parent or orchestrator level with optional user escalation."""
+    clean_opts = [str(o).strip() for o in (options or []) if str(o).strip()]
+    clean_rec = str(recommended or "").strip()
+    if clean_rec and clean_opts and clean_rec not in clean_opts:
+        # Match substring if caller wrote without '(Recommended)' prefix
+        matched_rec = next((o for o in clean_opts if clean_rec.lower() in o.lower()), clean_opts[0])
+        clean_rec = matched_rec
+    fallback_choice = clean_rec or (clean_opts[0] if clean_opts else "Proceed with best engineering judgment.")
+
+    chat_fn = llm_chat_fn
+    if chat_fn is None and base_url and model:
+        from swarm_run import openai_chat
+
+        chat_fn = openai_chat
+
+    if chat_fn is None:
+        return {
+            "ok": True,
+            "answered_by": str(target or "orchestrator"),
+            "selected": [fallback_choice] if clean_opts else [],
+            "answer": fallback_choice,
+            "rationale": "Deterministic default selection (no LLM judge configured).",
+            "escalate_to_user": False,
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+        }
+
+    role_lbl = "parent supervising agent" if target == "parent" else "swarm orchestrator"
+    opts_block = (
+        "\n".join(f"  {i + 1}. {opt}" for i, opt in enumerate(clean_opts))
+        if clean_opts
+        else "  (No fixed options; provide a concise direct answer.)"
+    )
+    sys_prompt = (
+        f"You are the {role_lbl} answering a structured decision question from worker `{from_agent}`.\n"
+        "Respond ONLY with valid JSON matching:\n"
+        '{"selected": ["exact option string"], "answer": "concise instruction", '
+        '"rationale": "short reason", "escalate_to_user": false}\n'
+        "Set escalate_to_user=true ONLY if this choice involves external product preference, billing, "
+        "destructive action, or ambiguous user intent that cannot be decided from code/specs alone."
+    )
+    user_prompt = (
+        f"## Goal / Context\n{goal or 'Complete the assigned swarm tickets cleanly.'}\n\n"
+        + (f"## Swarm Board Snapshot\n{board_context[:1500]}\n\n" if board_context else "")
+        + f"## Question from `{from_agent}`\n{question}\n\n"
+        + (f"## Worker Context\n{context}\n\n" if context else "")
+        + f"## Options (multi_select={bool(is_multi_select)}, allow_custom={bool(allow_custom)})\n{opts_block}\n"
+        + (f"\nWorker recommended: {clean_rec}\n" if clean_rec else "")
+    )
+    eff, bud = resolve_reasoning_effort(reasoning_effort, lane="architect", auto_escalate=False)
+    call_kw: dict[str, Any] = {
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": 600,
+        "temperature": 0.0,
+    }
+    if base_url:
+        call_kw["base_url"] = base_url
+    if api_key:
+        call_kw["api_key"] = api_key
+    if model:
+        call_kw["model"] = model
+    if _fn_accepts_kwarg(chat_fn, "stream"):
+        call_kw["stream"] = False
+    if _fn_accepts_kwarg(chat_fn, "reasoning_effort"):
+        call_kw["reasoning_effort"] = eff
+    if _fn_accepts_kwarg(chat_fn, "reasoning_budget"):
+        call_kw["reasoning_budget"] = bud
+
+    raw_resp: dict[str, Any] = {}
+    try:
+        raw_resp = chat_fn(**call_kw) or {}
+        raw_text = str(raw_resp.get("content") or raw_resp.get("reasoning_content") or "")
+        parsed = _extract_json_dict(raw_text) or {}
+    except Exception:
+        parsed = {}
+
+    raw_selected = parsed.get("selected")
+    if isinstance(raw_selected, str):
+        sel_list = [raw_selected.strip()] if raw_selected.strip() else []
+    elif isinstance(raw_selected, list):
+        sel_list = [str(x).strip() for x in raw_selected if str(x).strip()]
+    else:
+        sel_list = []
+
+    if clean_opts and not allow_custom:
+        valid_lower = {o.lower(): o for o in clean_opts}
+        validated = [valid_lower[s.lower()] for s in sel_list if s.lower() in valid_lower]
+        if not validated:
+            validated = [fallback_choice]
+        sel_list = validated if is_multi_select else validated[:1]
+    elif clean_opts and sel_list:
+        valid_lower = {o.lower(): o for o in clean_opts}
+        sel_list = [valid_lower.get(s.lower(), s) for s in (sel_list if is_multi_select else sel_list[:1])]
+    elif clean_opts:
+        sel_list = [fallback_choice]
+
+    ans_txt = str(parsed.get("answer") or "").strip() or (
+        ", ".join(sel_list) if sel_list else fallback_choice
+    )
+    rationale = str(parsed.get("rationale") or "").strip() or (
+        "Selected based on repo spec and swarm goal." if parsed else "Malformed LLM JSON; used fallback."
+    )
+    escalate = bool(parsed.get("escalate_to_user", False))
+    return {
+        "ok": True,
+        "answered_by": str(target or "orchestrator"),
+        "selected": sel_list,
+        "answer": ans_txt,
+        "rationale": rationale,
+        "escalate_to_user": escalate,
+        "prompt_tokens": int(raw_resp.get("prompt_tokens") or 0),
+        "cached_tokens": int(raw_resp.get("cached_tokens") or 0),
+        "completion_tokens": int(raw_resp.get("completion_tokens") or 0),
+    }

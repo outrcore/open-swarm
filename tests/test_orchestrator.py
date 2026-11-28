@@ -1111,6 +1111,59 @@ class ReviewAndRepairAgentTests(unittest.TestCase):
             {"reasoning_effort": "xhigh"},
         )
 
+    def test_answer_agent_question_and_dag_upstream_failure_marker(self) -> None:
+        from orchestrator import answer_agent_question, run_dag_waves
+
+        # 1) answer_agent_question via mock LLM + escalation flag
+        def _fake_chat(**kwargs: Any) -> dict[str, Any]:
+            return {
+                "content": '{"selected": ["Option B"], "answer": "Use Option B for determinism", "rationale": "Matches spec", "escalate_to_user": true}',
+                "prompt_tokens": 50,
+                "completion_tokens": 25,
+            }
+
+        ans = answer_agent_question(
+            question="Which tie-breaker?",
+            options=["Option A", "Option B"],
+            context="Tie in DAG scheduler",
+            from_agent="coder-a",
+            target="orchestrator",
+            recommended="Option A",
+            llm_chat_fn=_fake_chat,
+        )
+        self.assertTrue(ans["ok"])
+        self.assertEqual(ans["selected"], ["Option B"])
+        self.assertTrue(ans["escalate_to_user"])
+        self.assertEqual(ans["prompt_tokens"], 50)
+
+        # Deterministic fallback when llm_chat_fn is None
+        fb = answer_agent_question(
+            question="Pick one",
+            options=["First", "Second"],
+            recommended="Second",
+        )
+        self.assertEqual(fb["selected"], ["Second"])
+        self.assertFalse(fb["escalate_to_user"])
+
+        # 2) run_dag_waves emits [UPSTREAM FAILED] context when wave 0 fails
+        seen_ctx: list[str] = []
+
+        def _exec_wave(wave_idx: int, wave_tasks: list[dict[str, Any]], ctx: str) -> list[dict[str, Any]]:
+            seen_ctx.append(ctx)
+            if wave_idx == 0:
+                return [{"id": "T1", "tests_ok": False, "stage": "failed", "error": "boom"}]
+            return [{"id": "T2", "tests_ok": True, "stage": "passed"}]
+
+        dag_out = run_dag_waves(
+            [
+                {"id": "T1", "title": "Engine"},
+                {"id": "T2", "title": "Server", "depends_on": ["T1"]},
+            ],
+            _exec_wave,
+        )
+        self.assertIn("[UPSTREAM FAILED] T1", seen_ctx[1])
+        self.assertEqual(dag_out["waves"][1]["failed_dependencies"], [{"task_id": "T2", "failed_depends_on": ["T1"]}])
+
 
 if __name__ == "__main__":
     unittest.main()
