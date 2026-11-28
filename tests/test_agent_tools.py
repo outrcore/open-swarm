@@ -437,6 +437,50 @@ class DetectFileCollisionsTests(unittest.TestCase):
             self.assertTrue(ui_ok)
             self.assertEqual(ui_err, "")
 
+    def test_decompose_goal_preserves_reasoning_effort_and_delegation_fields(self) -> None:
+        from agent_tools import decompose_goal_to_tasks
+
+        seen_kwargs: dict = {}
+
+        def _fake_chat(**kwargs):
+            seen_kwargs.update(kwargs)
+            return {
+                "content": json.dumps(
+                    [
+                        {
+                            "id": "T1",
+                            "title": "Core kernel",
+                            "spec": "Write kernel",
+                            "lane": "deep-reason",
+                            "reasoning_effort": "xhigh",
+                            "preferred_model": "outrcore/Qwen3.8-27B-K27",
+                            "collaborators": ["security-auditor"],
+                            "can_delegate": True,
+                            "owned_files": ["kernel.py"],
+                        }
+                    ]
+                )
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "kernel.py").write_text("x = 1\n", encoding="utf-8")
+            tickets = decompose_goal_to_tasks(
+                repo=root,
+                goal="Optimize kernel",
+                base_url="http://127.0.0.1:18727/v1",
+                model="m",
+                reasoning_effort="high",
+                available_roster=[{"role": "security-auditor", "model": "m", "reasoning_effort": "high"}],
+                chat_fn=_fake_chat,
+            )
+            self.assertEqual(seen_kwargs.get("reasoning_effort"), "high")
+            self.assertEqual(len(tickets), 1)
+            self.assertEqual(tickets[0]["reasoning_effort"], "xhigh")
+            self.assertEqual(tickets[0]["preferred_model"], "outrcore/Qwen3.8-27B-K27")
+            self.assertEqual(tickets[0]["collaborators"], ["security-auditor"])
+            self.assertTrue(tickets[0]["can_delegate"])
+
 
 if __name__ == "__main__":
     unittest.main()

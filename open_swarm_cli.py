@@ -30,7 +30,7 @@ SWARM_DIR = Path(__file__).resolve().parent
 if str(SWARM_DIR) not in sys.path:
     sys.path.insert(0, str(SWARM_DIR))
 
-CLI_VERSION = "0.5.3"
+CLI_VERSION = "0.5.4"
 
 
 def _default_state_dir() -> Path:
@@ -366,6 +366,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--api-key", default="outrcore-swarm")
     p_run.add_argument("--spend-cap-usd", type=float, default=1.0)
     p_run.add_argument("--tasks-json", required=True)
+    p_run.add_argument(
+        "--reasoning-effort",
+        default="auto",
+        choices=("auto", "off", "low", "medium", "high", "xhigh"),
+        help="Dynamic reasoning/thinking effort per worker (default: auto).",
+    )
     p_run.add_argument("--out", default="")
 
     args = ap.parse_args(argv)
@@ -453,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             api_key=args.api_key,
             spend_cap_usd=args.spend_cap_usd,
+            reasoning_effort=args.reasoning_effort,
         )
         txt = json.dumps(rec, indent=2)
         if args.out:

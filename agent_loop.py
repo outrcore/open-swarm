@@ -92,7 +92,7 @@ _FALLBACK_TOOL_INSTRUCTIONS = (
     "```\n"
     "Available tools: read_file, search_code, list_dir, edit_file, write_file, run_command, "
     "start_bg_cmd, poll_bg_cmd, stop_bg_cmd, git_diff, post_board, read_board, claim_file, "
-    "write_note, finish.\n"
+    "list_team, spawn_subagent, request_collaborator, set_reasoning_effort, write_note, finish.\n"
     "Call `finish` with a concise summary when done."
 )
 
@@ -295,6 +295,72 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "list_team",
+            "description": "Inspect active swarm peers, hired subagents, delegation capacity, current reasoning effort, and available specialist profiles/models.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_subagent",
+            "description": "Spawn a scoped child agent in a branched worktree to implement or test a subtask with optional model and reasoning_effort overrides.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string", "description": "Specialist role name (e.g. 'ui-specialist', 'test-engineer', 'coder')."},
+                    "task": {"type": "string", "description": "Clear actionable specification for the child subagent."},
+                    "owned_files": {"type": "array", "items": {"type": "string"}, "description": "Relative paths owned by this subagent."},
+                    "lane": {"type": "string", "description": "Routing lane ('coder', 'mechanical', 'deep-reason').", "default": "coder"},
+                    "reasoning_effort": {"type": "string", "description": "Reasoning effort: 'auto', 'off', 'low', 'medium', 'high', or 'xhigh'.", "default": "auto"},
+                    "model": {"type": "string", "description": "Optional approved model from list_team() available_profiles.", "default": ""},
+                    "acceptance_cmd": {"type": "string", "description": "Optional acceptance shell command for the child subagent.", "default": ""},
+                    "auto_apply": {"type": "boolean", "description": "Auto-apply child diff back into your worktree if clean.", "default": True},
+                },
+                "required": ["role", "task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_collaborator",
+            "description": "Consult an active peer (via swarm board) or a specialist advisor role/model on specific files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "peer_or_role": {"type": "string", "description": "Active peer agent_id or specialist role/profile name (e.g. 'reviewer', 'security-auditor', 'debugger')."},
+                    "request": {"type": "string", "description": "Specific question, review request, or collaboration ask."},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "Optional worktree-relative file paths for context."},
+                    "reasoning_effort": {"type": "string", "description": "Reasoning effort override ('auto', 'off', 'low', 'medium', 'high', 'xhigh').", "default": "auto"},
+                    "model": {"type": "string", "description": "Optional approved model from list_team().", "default": ""},
+                },
+                "required": ["peer_or_role", "request"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_reasoning_effort",
+            "description": "Adjust your own reasoning/thinking effort for subsequent turns ('off', 'low', 'medium', 'high', or 'xhigh').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "effort": {"type": "string", "description": "Target reasoning effort: 'off', 'low', 'medium', 'high', or 'xhigh'."},
+                    "reason": {"type": "string", "description": "Brief rationale for changing reasoning effort.", "default": ""},
+                },
+                "required": ["effort"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_note",
             "description": "Append a timestamped Markdown section to the agent's continuity note file.",
             "parameters": {
@@ -473,6 +539,16 @@ class WorktreeToolkit:
         board_store: Any = None,
         run_id: str = "",
         board_callback: Callable[..., Any] | None = None,
+        current_model: str = "",
+        team_roster: Sequence[dict[str, Any]] = (),
+        subagent_runner: Callable[..., dict[str, Any]] | None = None,
+        collaborator_runner: Callable[..., dict[str, Any]] | None = None,
+        delegation_depth: int = 0,
+        max_delegation_depth: int = 2,
+        max_subagents: int = 3,
+        reasoning_effort: str = "off",
+        reasoning_budget: int = 0,
+        on_reasoning_change: Callable[[str, int, str], None] | None = None,
     ) -> None:
         self.worktree = Path(worktree).resolve()
         self.agent_id = _sanitize_agent_id(agent_id)
@@ -484,6 +560,19 @@ class WorktreeToolkit:
         self.board_store = board_store
         self.run_id = str(run_id or "")
         self.board_callback = board_callback
+        self.current_model = str(current_model or "").strip()
+        self.team_roster: list[dict[str, Any]] = [dict(r) for r in (team_roster or []) if isinstance(r, dict)]
+        self.subagent_runner = subagent_runner
+        self.collaborator_runner = collaborator_runner
+        self.delegation_depth = max(0, int(delegation_depth))
+        self.max_delegation_depth = max(0, int(max_delegation_depth))
+        self.max_subagents = max(0, int(max_subagents))
+        self.reasoning_effort = str(reasoning_effort or "off").strip().lower() or "off"
+        self.reasoning_budget = max(0, int(reasoning_budget))
+        self.on_reasoning_change = on_reasoning_change
+        self.hired_subagents: list[dict[str, Any]] = []
+        self.collaborations: list[dict[str, Any]] = []
+        self.reasoning_history: list[str] = [self.reasoning_effort]
         norms: list[str] = []
         for entry in readonly_paths:
             norm = _normalize_readonly_entry(entry)
@@ -1537,6 +1626,349 @@ class WorktreeToolkit:
             "message": "Standalone mode: no shared board configured; proceeding locally.",
         }
 
+    def _roster_peers_and_profiles(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        peers: list[dict[str, Any]] = []
+        profiles: list[dict[str, Any]] = []
+        for entry in self.team_roster:
+            kind = str(entry.get("kind") or ("peer" if entry.get("agent_id") else "profile")).strip().lower()
+            if kind == "peer":
+                aid = str(entry.get("agent_id") or "").strip()
+                if aid and aid != self.agent_id:
+                    peers.append(dict(entry))
+            else:
+                profiles.append(dict(entry))
+        return peers, profiles
+
+    def _validate_team_model(
+        self,
+        requested_model: str,
+        requested_effort: str,
+        matched_profile: dict[str, Any] | None = None,
+    ) -> tuple[bool, str, str, str]:
+        """Validate optional `model` against current_model or roster profiles (`base_url` stays internal)."""
+        clean_model = str(requested_model or "").strip()
+        target_base_url = str((matched_profile or {}).get("base_url") or "").strip()
+        resolved_model = clean_model or str((matched_profile or {}).get("model") or self.current_model).strip()
+        if clean_model:
+            _, profiles = self._roster_peers_and_profiles()
+            allowed_models: dict[str, str] = {}
+            if self.current_model:
+                allowed_models[self.current_model.lower()] = ""
+            for prof in profiles:
+                pm = str(prof.get("model") or "").strip()
+                if pm:
+                    allowed_models[pm.lower()] = str(prof.get("base_url") or "").strip()
+            if clean_model.lower() not in allowed_models:
+                return (
+                    False,
+                    "",
+                    "",
+                    f"Model {clean_model!r} is not in the approved team roster; call list_team() first.",
+                )
+            if not target_base_url:
+                target_base_url = allowed_models[clean_model.lower()]
+
+        from orchestrator import normalize_reasoning_effort
+
+        raw_eff = str(requested_effort or "auto").strip()
+        norm_eff = normalize_reasoning_effort(raw_eff, default="auto")
+        if norm_eff == "auto" and matched_profile and matched_profile.get("reasoning_effort"):
+            norm_eff = normalize_reasoning_effort(matched_profile.get("reasoning_effort"), default="auto")
+        return True, resolved_model, target_base_url, norm_eff
+
+    def list_team(self) -> dict[str, Any]:
+        peers, profiles = self._roster_peers_and_profiles()
+        return {
+            "ok": True,
+            "agent_id": self.agent_id,
+            "current_model": self.current_model,
+            "delegation_depth": self.delegation_depth,
+            "max_delegation_depth": self.max_delegation_depth,
+            "remaining_subagent_slots": max(0, self.max_subagents - len(self.hired_subagents)),
+            "current_reasoning_effort": self.reasoning_effort,
+            "budget_tokens": self.reasoning_budget,
+            "active_peers": peers,
+            "hired_subagents": list(self.hired_subagents),
+            "available_profiles": profiles,
+        }
+
+    def set_reasoning_effort(self, effort: str, reason: str = "") -> dict[str, Any]:
+        from orchestrator import REASONING_BUDGET_TOKENS, REASONING_EFFORT_LEVELS, normalize_reasoning_effort
+
+        norm = normalize_reasoning_effort(effort, default="")
+        if norm not in REASONING_EFFORT_LEVELS:
+            return {
+                "ok": False,
+                "error": f"Invalid effort {effort!r}; expected one of {', '.join(REASONING_EFFORT_LEVELS)}.",
+            }
+        prev_eff = self.reasoning_effort
+        budget = int(REASONING_BUDGET_TOKENS[norm])
+        self.reasoning_effort = norm
+        self.reasoning_budget = budget
+        self.reasoning_history.append(norm)
+        clean_reason = scrub_secrets(str(reason or "").strip())[:240]
+        if self.on_reasoning_change is not None:
+            try:
+                self.on_reasoning_change(norm, budget, clean_reason)
+            except Exception:
+                pass
+        if self.board_store is not None or self.board_callback is not None:
+            self.post_board(
+                "EFFORT",
+                f"{self.agent_id} changed reasoning effort: {prev_eff} -> {norm}"
+                + (f" ({clean_reason})" if clean_reason else ""),
+            )
+        return {
+            "ok": True,
+            "previous_effort": prev_eff,
+            "current_reasoning_effort": norm,
+            "budget_tokens": budget,
+            "reason": clean_reason,
+        }
+
+    def _apply_safe_child_diff(self, diff_text: str, candidate_paths: Sequence[str] = ()) -> tuple[bool, list[str], str]:
+        paths_to_check: list[str] = [str(p).strip() for p in candidate_paths if str(p).strip()]
+        for ln in (diff_text or "").splitlines():
+            if ln.startswith("+++ b/") or ln.startswith("--- a/"):
+                cand = ln[6:].strip()
+                if cand and cand != "/dev/null" and cand not in paths_to_check:
+                    paths_to_check.append(cand)
+        resolved_rels: list[str] = []
+        for raw_p in paths_to_check:
+            resolved = self._resolve_path(raw_p)
+            if resolved[0] is None:
+                return False, [], f"Subagent diff path rejected ({raw_p}): {resolved[1]}"
+            rel = resolved[0]
+            if self._is_readonly(rel):
+                self._record_readonly_violation(rel)
+                return False, [], f"Subagent diff touches read-only path: {rel}"
+            resolved_rels.append(rel)
+
+        proc = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "apply", "--whitespace=nowarn", "-"],
+            input=diff_text,
+            cwd=str(self.worktree),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False, [], scrub_secrets((proc.stderr or proc.stdout or "git apply failed").strip())
+        for rel in resolved_rels:
+            self._record_written(rel)
+        self._purge_pycache()
+        return True, resolved_rels, ""
+
+    def spawn_subagent(
+        self,
+        role: str,
+        task: str,
+        owned_files: Sequence[str] | None = None,
+        lane: str = "coder",
+        reasoning_effort: str = "auto",
+        model: str = "",
+        acceptance_cmd: str = "",
+        auto_apply: bool = True,
+    ) -> dict[str, Any]:
+        clean_role = _sanitize_agent_id(str(role or "").strip() or "helper")
+        clean_task = str(task or "").strip()
+        if not clean_task:
+            return {"ok": False, "error": "task must be non-empty"}
+        if self.delegation_depth >= self.max_delegation_depth:
+            return {
+                "ok": False,
+                "error": f"Delegation depth limit reached ({self.delegation_depth}/{self.max_delegation_depth}).",
+            }
+        if len(self.hired_subagents) >= self.max_subagents:
+            return {
+                "ok": False,
+                "error": f"Subagent limit reached ({len(self.hired_subagents)}/{self.max_subagents}).",
+            }
+        if self.subagent_runner is None:
+            return {"ok": False, "error": "Subagent runner is not configured for this standalone session."}
+
+        _, profiles = self._roster_peers_and_profiles()
+        matched_profile = next(
+            (
+                p
+                for p in profiles
+                if str(p.get("role") or p.get("name") or p.get("id") or "").strip().lower() == clean_role.lower()
+            ),
+            None,
+        )
+        ok_model, resolved_model, resolved_base_url, resolved_effort = self._validate_team_model(
+            model, reasoning_effort, matched_profile=matched_profile
+        )
+        if not ok_model:
+            return {"ok": False, "error": resolved_effort}
+
+        owned_list = [str(p).strip() for p in (owned_files or []) if str(p).strip()]
+        for op in owned_list:
+            rp = self._resolve_path(op)
+            if rp[0] is None:
+                return {"ok": False, "error": f"Invalid owned_files entry {op!r}: {rp[1]}"}
+            if self._is_readonly(rp[0]):
+                return {"ok": False, "error": f"owned_files contains read-only path {rp[0]}"}
+
+        sub_idx = len(self.hired_subagents) + 1
+        subagent_id = f"{self.agent_id}/sub-{sub_idx}-{clean_role}"[:48]
+        if self.board_store is not None or self.board_callback is not None:
+            self.post_board(
+                "DELEGATE",
+                f"Hired {subagent_id} (model={resolved_model or 'default'}, effort={resolved_effort}): {clean_task[:200]}",
+            )
+
+        res = self.subagent_runner(
+            subagent_id=subagent_id,
+            parent_agent_id=self.agent_id,
+            role=clean_role,
+            task=clean_task,
+            owned_files=owned_list,
+            lane=str(lane or "coder").strip().lower(),
+            reasoning_effort=resolved_effort,
+            model=resolved_model,
+            base_url=resolved_base_url,
+            acceptance_cmd=str(acceptance_cmd or "").strip(),
+            readonly_paths=list(self.readonly_paths),
+            worktree=self.worktree,
+            delegation_depth=self.delegation_depth + 1,
+            board_store=self.board_store,
+            run_id=self.run_id,
+        )
+        diff_text = str(res.get("diff") or "")
+        written_files = list(res.get("written_files") or [])
+        applied_to_parent = False
+        apply_err = ""
+        if auto_apply and diff_text.strip():
+            applied_to_parent, applied_rels, apply_err = self._apply_safe_child_diff(diff_text, written_files)
+            if applied_rels:
+                for ar in applied_rels:
+                    if ar not in written_files:
+                        written_files.append(ar)
+
+        tokens_used = int(res.get("tokens_used") or (int(res.get("prompt_tokens") or 0) + int(res.get("completion_tokens") or 0)))
+        diff_stat = ", ".join(written_files) if written_files else ("diff present" if diff_text.strip() else "no changes")
+        rec = {
+            "subagent_id": subagent_id,
+            "role": clean_role,
+            "model": str(res.get("model") or resolved_model),
+            "reasoning_effort": str(res.get("reasoning_effort") or resolved_effort),
+            "ok": bool(res.get("ok")) and not apply_err,
+            "tests_ok": bool(res.get("tests_ok", res.get("ok"))),
+            "written_files": written_files,
+            "applied_to_parent": applied_to_parent,
+            "diff_stat": diff_stat,
+            "summary": scrub_secrets(str(res.get("summary") or "")),
+            "tokens_used": tokens_used,
+            "error": scrub_secrets(apply_err or str(res.get("error") or "")) or None,
+        }
+        self.hired_subagents.append(rec)
+        if self.board_store is not None or self.board_callback is not None:
+            self.post_board(
+                "SUBAGENT_DONE",
+                f"{subagent_id} finished (ok={rec['ok']}, tests_ok={rec['tests_ok']}, files={diff_stat}, tok={tokens_used})",
+            )
+        return rec
+
+    def request_collaborator(
+        self,
+        peer_or_role: str,
+        request: str,
+        files: Sequence[str] | None = None,
+        reasoning_effort: str = "auto",
+        model: str = "",
+    ) -> dict[str, Any]:
+        target = str(peer_or_role or "").strip()
+        clean_req = str(request or "").strip()
+        if not target or not clean_req:
+            return {"ok": False, "error": "peer_or_role and request must be non-empty"}
+
+        peers, profiles = self._roster_peers_and_profiles()
+        matched_peer = next(
+            (p for p in peers if str(p.get("agent_id") or "").strip().lower() == target.lower()),
+            None,
+        )
+        if matched_peer is not None:
+            peer_id = str(matched_peer["agent_id"])
+            post_res = self.post_board("COLLAB_REQUEST", clean_req, to_agent=peer_id)
+            board_res = self.read_board(since_seq=0)
+            all_ev = list(board_res.get("events") or board_res.get("messages") or [])
+            peer_msgs = [
+                m
+                for m in all_ev
+                if isinstance(m, dict) and str(m.get("from_agent") or m.get("from_role") or "") == peer_id
+            ][-6:]
+            rec = {
+                "ok": True,
+                "mode": "peer_board",
+                "peer": peer_id,
+                "posted": post_res,
+                "peer_messages": peer_msgs,
+            }
+            self.collaborations.append({"mode": "peer_board", "target": peer_id, "request": clean_req[:180]})
+            return rec
+
+        matched_profile = next(
+            (
+                p
+                for p in profiles
+                if str(p.get("role") or p.get("name") or p.get("id") or "").strip().lower() == target.lower()
+            ),
+            None,
+        )
+        ok_model, resolved_model, resolved_base_url, resolved_effort = self._validate_team_model(
+            model, reasoning_effort, matched_profile=matched_profile
+        )
+        if not ok_model:
+            return {"ok": False, "error": resolved_effort}
+
+        file_snippets: dict[str, str] = {}
+        for raw_f in (files or []):
+            rf = self._resolve_path(str(raw_f))
+            if rf[0] is not None and rf[1].is_file():
+                try:
+                    file_snippets[rf[0]] = rf[1].read_text(encoding="utf-8", errors="replace")[:4000]
+                except OSError:
+                    pass
+
+        if self.collaborator_runner is None:
+            return {"ok": False, "error": "Collaborator runner is not configured for this standalone session."}
+
+        res = self.collaborator_runner(
+            parent_agent_id=self.agent_id,
+            role=target,
+            request=clean_req,
+            file_snippets=file_snippets,
+            reasoning_effort=resolved_effort,
+            model=resolved_model,
+            base_url=resolved_base_url,
+            run_id=self.run_id,
+        )
+        advice = scrub_secrets(str(res.get("advice") or res.get("content") or ""))
+        tokens_used = int(res.get("tokens_used") or (int(res.get("prompt_tokens") or 0) + int(res.get("completion_tokens") or 0)))
+        if self.board_store is not None or self.board_callback is not None:
+            self.post_board("COLLAB", f"Consulted {target} ({res.get('reasoning_effort') or resolved_effort}): {advice[:200]}")
+        rec = {
+            "ok": bool(res.get("ok", True)),
+            "mode": "specialist",
+            "collaborator": target,
+            "model": str(res.get("model") or resolved_model),
+            "reasoning_effort": str(res.get("reasoning_effort") or resolved_effort),
+            "advice": advice,
+            "tokens_used": tokens_used,
+            "error": res.get("error"),
+        }
+        self.collaborations.append(
+            {
+                "mode": "specialist",
+                "target": target,
+                "model": rec["model"],
+                "reasoning_effort": rec["reasoning_effort"],
+                "tokens_used": tokens_used,
+            }
+        )
+        return rec
+
     def write_note(self, title: str, body: str) -> dict[str, Any]:
         notes_rel = f".open_swarm/notes/{self.agent_id}.md"
         resolved = self._resolve_path(notes_rel)
@@ -1641,6 +2073,32 @@ class WorktreeToolkit:
                 return self.read_board(since_seq=parsed.get("since_seq", 0))
             if name == "claim_file":
                 return self.claim_file(path=parsed["path"])
+            if name == "list_team":
+                return self.list_team()
+            if name == "spawn_subagent":
+                return self.spawn_subagent(
+                    role=parsed["role"],
+                    task=parsed["task"],
+                    owned_files=parsed.get("owned_files"),
+                    lane=parsed.get("lane", "coder"),
+                    reasoning_effort=parsed.get("reasoning_effort", "auto"),
+                    model=parsed.get("model", ""),
+                    acceptance_cmd=parsed.get("acceptance_cmd", ""),
+                    auto_apply=bool(parsed.get("auto_apply", True)),
+                )
+            if name == "request_collaborator":
+                return self.request_collaborator(
+                    peer_or_role=parsed["peer_or_role"],
+                    request=parsed["request"],
+                    files=parsed.get("files"),
+                    reasoning_effort=parsed.get("reasoning_effort", "auto"),
+                    model=parsed.get("model", ""),
+                )
+            if name == "set_reasoning_effort":
+                return self.set_reasoning_effort(
+                    effort=parsed["effort"],
+                    reason=parsed.get("reason", ""),
+                )
             if name == "write_note":
                 return self.write_note(
                     title=parsed["title"],
@@ -1707,8 +2165,12 @@ def _openai_chat_turn(
     temperature: float = 0.0,
     timeout_s: int = 600,
     stream: bool = True,
+    reasoning_effort: str | None = None,
+    reasoning_budget: int | None = None,
     on_delta: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
+    from swarm_run import build_reasoning_payload_fields
+
     url = _chat_completions_url(base_url)
     payload: dict[str, Any] = {
         "model": model,
@@ -1718,6 +2180,7 @@ def _openai_chat_turn(
     }
     if max_tokens is not None and int(max_tokens) > 0:
         payload["max_tokens"] = int(max_tokens)
+    payload.update(build_reasoning_payload_fields(base_url, reasoning_effort, reasoning_budget))
     if tools is not None:
         payload["tools"] = tools
     if stream:
@@ -2063,8 +2526,26 @@ def run_agent_loop(
     run_id: str = "",
     board_callback: Callable[..., Any] | None = None,
     device_name: str = "",
+    reasoning_effort: str | None = None,
+    reasoning_budget: int | None = None,
+    team_roster: Sequence[dict[str, Any]] = (),
+    subagent_runner: Callable[..., dict[str, Any]] | None = None,
+    collaborator_runner: Callable[..., dict[str, Any]] | None = None,
+    delegation_depth: int = 0,
+    max_delegation_depth: int = 2,
+    max_subagents: int = 3,
 ) -> dict[str, Any]:
     """Execute a multi-turn tool-calling agent loop inside a confined git worktree."""
+    from orchestrator import REASONING_BUDGET_TOKENS, normalize_reasoning_effort
+
+    init_effort = normalize_reasoning_effort(reasoning_effort, default="auto")
+    if init_effort == "auto":
+        init_effort = "off"
+    init_budget = (
+        max(0, int(reasoning_budget))
+        if reasoning_budget is not None
+        else int(REASONING_BUDGET_TOKENS.get(init_effort, 0))
+    )
     toolkit = WorktreeToolkit(
         worktree=worktree,
         readonly_paths=readonly_paths,
@@ -2074,6 +2555,15 @@ def run_agent_loop(
         board_store=board_store,
         run_id=run_id,
         board_callback=board_callback,
+        current_model=model,
+        team_roster=team_roster,
+        subagent_runner=subagent_runner,
+        collaborator_runner=collaborator_runner,
+        delegation_depth=delegation_depth,
+        max_delegation_depth=max_delegation_depth,
+        max_subagents=max_subagents,
+        reasoning_effort=init_effort,
+        reasoning_budget=init_budget,
     )
     env_header = _build_turn0_env_header(worktree, device_name=device_name, sandbox_mode=toolkit.sandbox_mode)
     turn0_user = f"{env_header}\n\n{user_prompt}" if user_prompt else env_header
@@ -2107,6 +2597,7 @@ def run_agent_loop(
                     "kind": "agent_stage",
                     "agent_id": agent_id,
                     "stage": "running",
+                    "reasoning_effort": toolkit.reasoning_effort,
                     "snippet": str(snippet or "")[-140:],
                 }
             )
@@ -2120,6 +2611,12 @@ def run_agent_loop(
 
             messages = _compact_messages_if_needed(messages, compact_threshold_chars)
             _emit(f"Turn {turn_idx}/{max_turns}")
+            turn_effort = (
+                toolkit.reasoning_effort
+                if (reasoning_effort is not None or len(toolkit.reasoning_history) > 1)
+                else None
+            )
+            turn_budget = toolkit.reasoning_budget if turn_effort is not None else None
 
             try:
                 resp = _openai_chat_turn(
@@ -2132,6 +2629,8 @@ def run_agent_loop(
                     temperature=temperature,
                     timeout_s=timeout_s,
                     stream=True,
+                    reasoning_effort=turn_effort,
+                    reasoning_budget=turn_budget,
                     on_delta=on_delta,
                 )
             except urllib.error.HTTPError as exc:
@@ -2161,6 +2660,8 @@ def run_agent_loop(
                         temperature=temperature,
                         timeout_s=timeout_s,
                         stream=True,
+                        reasoning_effort=turn_effort,
+                        reasoning_budget=turn_budget,
                         on_delta=on_delta,
                     )
                 else:
@@ -2322,6 +2823,10 @@ def run_agent_loop(
         "written_files": list(toolkit.written_files),
         "readonly_violations": list(toolkit.readonly_violations),
         "notes_path": toolkit.notes_path,
+        "reasoning_effort": toolkit.reasoning_effort,
+        "reasoning_history": list(toolkit.reasoning_history),
+        "subagents": list(toolkit.hired_subagents),
+        "collaborations": list(toolkit.collaborations),
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "completion_tokens": completion_tokens,

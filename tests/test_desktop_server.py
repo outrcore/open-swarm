@@ -821,7 +821,7 @@ class DesktopServerTests(unittest.TestCase):
         self.assertIn('name="open-swarm-csrf"', html)
         st_cfg, cfg = _http_json(f"{self.base}/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertEqual(cfg["version"], "0.5.3")
+        self.assertEqual(cfg["version"], "0.5.4")
         csrf_tok = cfg["csrf_token"]
 
         # 2) Bad Host, bad Origin, and browser Origin without X-OpenSwarm-CSRF are blocked (403)
@@ -992,12 +992,34 @@ class DesktopServerTests(unittest.TestCase):
         self.state._save_run(rec_secret)
         st_exp, exp = _http_json(f"{self.base}/api/runs/gate-run-1/export")
         self.assertEqual(st_exp, 200)
-        self.assertEqual(exp["version"], "0.5.3")
+        self.assertEqual(exp["version"], "0.5.4")
         self.assertEqual(exp["summary_metrics"]["total_turns"], 4)
         self.assertEqual(exp["summary_metrics"]["total_tool_calls"], 9)
         self.assertEqual(exp["summary_metrics"]["tool_histogram"]["run_command"], 4)
         self.assertNotIn("sk-proj-secrettrace12345678", json.dumps(exp))
         self.assertIn("[REDACTED]", exp["run"]["results"][0]["test_output"])
+
+    def test_v054_config_and_reasoning_effort_run(self) -> None:
+        st_cfg, cfg = _http_json(f"{self.base}/api/config")
+        self.assertEqual(st_cfg, 200)
+        self.assertEqual(cfg["version"], "0.5.4")
+        self.assertEqual(cfg["reasoning_effort_levels"], ["auto", "off", "low", "medium", "high", "xhigh"])
+
+        st_run, rec = _http_json(
+            f"{self.base}/api/runs",
+            method="POST",
+            payload={
+                "repo": str(self.repo_dir),
+                "backend_url": "http://127.0.0.1:18727/v1",
+                "model": "m",
+                "reasoning_effort": "high",
+                "auto_escalate_reasoning": False,
+                "tasks": [{"id": "T1", "title": "Reasoned task", "spec": "Do it", "acceptance_cmd": "true"}],
+            },
+        )
+        self.assertEqual(st_run, 202)
+        self.assertEqual(rec["reasoning_effort"], "high")
+        self.assertFalse(rec["auto_escalate_reasoning"])
 
 
 if __name__ == "__main__":

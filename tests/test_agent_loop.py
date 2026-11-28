@@ -900,6 +900,10 @@ class Phase2BACIUpgradeTests(unittest.TestCase):
             "post_board",
             "read_board",
             "claim_file",
+            "list_team",
+            "spawn_subagent",
+            "request_collaborator",
+            "set_reasoning_effort",
             "write_note",
             "finish",
         }
@@ -1250,6 +1254,116 @@ class Phase2BSwarmRunTests(unittest.TestCase):
             '<parameter=content>\nprint("hello")\n</parameter>\n</function>\n</tool_call>'
         )
         self.assertEqual(calls, [("write_file", {"path": "app.py", "content": 'print("hello")'})])
+
+    def test_autonomous_team_formation_and_live_reasoning_control(self) -> None:
+        import subprocess
+        from agent_loop import run_agent_loop
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _g = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+            subprocess.run([*_g, "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run([*_g, "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run([*_g, "config", "user.email", "t@local"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "README.md").write_text("# Team\n", encoding="utf-8")
+            (repo / "secret.py").write_text("TOKEN = 1\n", encoding="utf-8")
+            subprocess.run([*_g, "add", "-A"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run([*_g, "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            sub_calls: list[dict] = []
+            collab_calls: list[dict] = []
+
+            def _mock_subagent(**kw):
+                sub_calls.append(kw)
+                diff = (
+                    "diff --git a/helper.py b/helper.py\n"
+                    "new file mode 100644\n"
+                    "--- /dev/null\n"
+                    "+++ b/helper.py\n"
+                    "@@ -0,0 +1,2 @@\n"
+                    "+def greet():\n"
+                    "+    return 'hi'\n"
+                )
+                return {
+                    "ok": True,
+                    "tests_ok": True,
+                    "model": kw.get("model") or "m",
+                    "reasoning_effort": kw.get("reasoning_effort") or "low",
+                    "written_files": ["helper.py"],
+                    "diff": diff,
+                    "summary": "Created helper.py",
+                    "tokens_used": 80,
+                }
+
+            def _mock_collab(**kw):
+                collab_calls.append(kw)
+                return {
+                    "ok": True,
+                    "model": kw.get("model") or "m",
+                    "reasoning_effort": "high",
+                    "advice": "Looks good.",
+                    "tokens_used": 40,
+                }
+
+            turn = {"i": 0}
+            seen_efforts: list[str | None] = []
+
+            def _tc(tid: str, name: str, args: dict) -> dict:
+                return {"id": tid, "type": "function", "function": {"name": name, "arguments": args}}
+
+            def _handler(_idx, body):
+                seen_efforts.append(body.get("reasoning_effort"))
+                i = turn["i"]
+                turn["i"] += 1
+                if i == 0:
+                    return {
+                        "tool_calls": [
+                            _tc("t1", "list_team", {}),
+                            _tc("t2", "set_reasoning_effort", {"effort": "high", "reason": "need deeper check"}),
+                        ]
+                    }
+                if i == 1:
+                    return {
+                        "tool_calls": [
+                            _tc("t3", "spawn_subagent", {"role": "helper", "task": "create helper.py", "owned_files": ["helper.py"]}),
+                            _tc("t4", "spawn_subagent", {"role": "helper", "task": "bad ro", "owned_files": ["secret.py"]}),
+                            _tc("t5", "request_collaborator", {"peer_or_role": "reviewer", "request": "audit"}),
+                        ]
+                    }
+                return {"tool_calls": [_tc("t6", "finish", {"summary": "Team done"})]}
+
+            with MockOpenAIServer(_handler) as srv:
+                res = run_agent_loop(
+                    worktree=repo,
+                    system_prompt="SYS",
+                    user_prompt="Coordinate team",
+                    base_url=srv.url,
+                    api_key="k",
+                    model="m",
+                    readonly_paths=["secret.py"],
+                    reasoning_effort="low",
+                    team_roster=[
+                        {"kind": "peer", "agent_id": "coder-b", "ticket": "T2", "model": "m"},
+                        {"kind": "profile", "role": "helper", "model": "m", "reasoning_effort": "low"},
+                        {"kind": "profile", "role": "reviewer", "model": "m", "reasoning_effort": "high"},
+                    ],
+                    subagent_runner=_mock_subagent,
+                    collaborator_runner=_mock_collab,
+                    max_subagents=2,
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(seen_efforts[0], "low")
+            self.assertEqual(seen_efforts[1], "high")
+            self.assertEqual(res["reasoning_effort"], "high")
+            self.assertEqual(res["reasoning_history"], ["low", "high"])
+            self.assertTrue((repo / "helper.py").is_file())
+            self.assertEqual(len(sub_calls), 1)
+            self.assertEqual(len(collab_calls), 1)
+            self.assertEqual(len(res["subagents"]), 1)
+            self.assertTrue(res["subagents"][0]["applied_to_parent"])
+            self.assertEqual(len(res["collaborations"]), 1)
 
 
 if __name__ == "__main__":

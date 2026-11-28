@@ -11,6 +11,7 @@ module providing:
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -413,6 +414,23 @@ def _normalize_ticket(item: Any, fallback_goal: str, index: int) -> dict[str, An
         deps = [str(d).strip() for d in item["depends_on"] if str(d).strip()]
         if deps:
             out_ticket["depends_on"] = deps
+    raw_effort = item.get("reasoning_effort")
+    if raw_effort is not None and str(raw_effort).strip():
+        from orchestrator import normalize_reasoning_effort
+
+        out_ticket["reasoning_effort"] = normalize_reasoning_effort(raw_effort, default="auto")
+    if item.get("preferred_model"):
+        out_ticket["preferred_model"] = str(item["preferred_model"]).strip()
+    if item.get("preferred_role"):
+        out_ticket["preferred_role"] = str(item["preferred_role"]).strip()
+    if isinstance(item.get("collaborators"), list):
+        collabs = [str(c).strip() for c in item["collaborators"] if str(c).strip()]
+        if collabs:
+            out_ticket["collaborators"] = collabs
+    if "can_delegate" in item:
+        out_ticket["can_delegate"] = bool(item.get("can_delegate"))
+    else:
+        out_ticket["can_delegate"] = True
     return out_ticket
 
 
@@ -425,6 +443,8 @@ def decompose_goal_to_tasks(
     api_key: str = "outrcore-swarm",
     continuity_brief: str = "",
     max_agents: int = 3,
+    reasoning_effort: str = "medium",
+    available_roster: list[dict[str, Any]] | None = None,
     chat_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Decompose a high-level goal into 1..max_agents non-overlapping parallel tickets."""
@@ -433,10 +453,27 @@ def decompose_goal_to_tasks(
     fn = chat_fn or swarm_run.openai_chat
 
     try:
+        from orchestrator import normalize_reasoning_effort
+
         tree_files = [p.relative_to(root).as_posix() for p in _iter_repo_files(root)[:60]]
         tree_txt = "\n".join(f"- {rel}" for rel in tree_files) or "(empty repository)"
         symbols_txt = index_repo_symbols(root, max_chars=1800) or "(no symbols indexed)"
         brief_section = f"\n\n## Continuity Brief\n{continuity_brief.strip()}" if (continuity_brief or "").strip() else ""
+        roster_lines: list[str] = []
+        for prof in available_roster or []:
+            if not isinstance(prof, dict):
+                continue
+            r_name = str(prof.get("role") or prof.get("name") or prof.get("id") or "").strip()
+            r_model = str(prof.get("model") or "").strip()
+            r_effort = str(prof.get("reasoning_effort") or "auto").strip()
+            r_desc = str(prof.get("description") or "").strip()
+            if r_name:
+                roster_lines.append(f"- {r_name} (model={r_model or 'default'}, effort={r_effort}): {r_desc}")
+        roster_section = (
+            "\n\n## Available Specialist Roster\n" + "\n".join(roster_lines)
+            if roster_lines
+            else ""
+        )
 
         system_prompt = (
             "You are a principal software architect decomposing an engineering goal into "
@@ -444,12 +481,18 @@ def decompose_goal_to_tasks(
             "Assign disjoint `owned_files` per ticket whenever possible to prevent merge collisions.\n"
             "When one module defines shared contracts or APIs used by others, give it an `id`, set `\"phase\": \"contract\"`, "
             "and list its `id` in downstream tickets' `depends_on`.\n"
+            "Choose `reasoning_effort` per ticket (`\"off\"` for boilerplate/mechanical, `\"low\"` or `\"medium\"` for standard coding, "
+            "`\"high\"` or `\"xhigh\"` for hard concurrency/architecture bugs) and set `can_delegate: true` plus optional `collaborators` when an agent should consult specialists or spawn subagents.\n"
             "For Python repositories, always write stdlib unittest.TestCase tests and use "
             "'python3 -m unittest <test_file_or_discover>' as acceptance_cmd — never assume pytest or bare 'python' is installed.\n"
             "Respond ONLY with a valid JSON array matching this exact schema:\n"
             '[{"id": "T1", "title": "<short title>", "spec": "<clear implementation spec with tests>", '
             '"acceptance_cmd": "<shell test command>", '
             '"lane": "coder" | "mechanical" | "deep-reason", '
+            '"reasoning_effort": "off" | "low" | "medium" | "high" | "xhigh", '
+            '"preferred_model": "", '
+            '"collaborators": [], '
+            '"can_delegate": true, '
             '"owned_files": ["relative/path.py"], '
             '"phase": "contract" | "impl", '
             '"depends_on": []}]'
@@ -459,20 +502,31 @@ def decompose_goal_to_tasks(
             f"## Repository Files (up to 60)\n{tree_txt}\n\n"
             f"## Repository Symbols\n{symbols_txt}"
             f"{brief_section}"
+            f"{roster_section}"
         )
 
-        resp = fn(
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            messages=[
+        chat_kwargs: dict[str, Any] = {
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            max_tokens=2048,
-            temperature=0.0,
-            stream=False,
-        )
+            "max_tokens": 2048,
+            "temperature": 0.0,
+            "stream": False,
+        }
+        norm_effort = normalize_reasoning_effort(reasoning_effort, default="medium")
+        try:
+            sig = inspect.signature(fn)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if (has_varkw or "reasoning_effort" in sig.parameters) and norm_effort != "auto":
+                chat_kwargs["reasoning_effort"] = norm_effort
+        except (TypeError, ValueError):
+            pass
+
+        resp = fn(**chat_kwargs)
         raw_content = str((resp or {}).get("content") or "")
         parsed = _extract_json_array(raw_content)
         if not parsed:

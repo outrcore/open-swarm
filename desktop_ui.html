@@ -310,6 +310,14 @@
           <button id="segResearch" onclick="setMode('research')">Research</button>
           <button id="segAsk" onclick="setMode('ask')">Ask</button>
         </div>
+        <select id="reasoningEffort" title="Reasoning / thinking effort" onchange="savePrefs()" style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:4px 8px;font-size:12px;color:var(--text);">
+          <option value="auto">Thinking: Auto (Orchestrator)</option>
+          <option value="off">Thinking: Off</option>
+          <option value="low">Thinking: Low</option>
+          <option value="medium">Thinking: Medium</option>
+          <option value="high">Thinking: High</option>
+          <option value="xhigh">Thinking: Extra High</option>
+        </select>
         <div class="spacer"></div>
         <button class="ghost danger-txt" id="stopAskBtn" onclick="stopAsk()" style="display:none;">Stop</button>
         <button class="primary" id="runBtn" onclick="handlePrimaryAction()">Run</button>
@@ -681,6 +689,7 @@ function savePrefs() {
       repoPath: document.getElementById("repoPath").value,
       spendCap: document.getElementById("spendCap").value,
       repairTurns: document.getElementById("repairTurns").value,
+      reasoningEffort: document.getElementById("reasoningEffort").value,
       autoReview: document.getElementById("autoReview").checked,
       darkMode: document.getElementById("darkToggle").checked,
       resEvalCmd: document.getElementById("resEvalCmd").value,
@@ -732,6 +741,7 @@ function addTicket() {
     spec: "Describe files to build/update and unit tests.",
     acceptance_cmd: "python3 -m unittest discover -s tests -v",
     lane: "coder",
+    reasoning_effort: "auto",
     model: ""
   });
   renderTickets();
@@ -762,6 +772,14 @@ function renderTickets() {
           <option value="coder" ${(t.lane || 'coder') === 'coder' ? 'selected' : ''}>coder</option>
           <option value="mechanical" ${t.lane === 'mechanical' ? 'selected' : ''}>mechanical</option>
           <option value="deep-reason" ${t.lane === 'deep-reason' ? 'selected' : ''}>deep-reason</option>
+        </select>
+        <select onchange="tickets[${i}].reasoning_effort=this.value;savePrefs()" title="Ticket thinking effort">
+          <option value="auto" ${(t.reasoning_effort || 'auto') === 'auto' ? 'selected' : ''}>auto</option>
+          <option value="off" ${t.reasoning_effort === 'off' ? 'selected' : ''}>off</option>
+          <option value="low" ${t.reasoning_effort === 'low' ? 'selected' : ''}>low</option>
+          <option value="medium" ${t.reasoning_effort === 'medium' ? 'selected' : ''}>medium</option>
+          <option value="high" ${t.reasoning_effort === 'high' ? 'selected' : ''}>high</option>
+          <option value="xhigh" ${t.reasoning_effort === 'xhigh' ? 'selected' : ''}>xhigh</option>
         </select>
         <input style="width:130px;font-family:var(--mono);" value="${escapeHtml(t.model || '')}" onchange="tickets[${i}].model=this.value.trim();savePrefs()" placeholder="Model override" />
         <button class="ghost danger-txt" onclick="removeTicket(${i})">×</button>
@@ -873,6 +891,7 @@ async function launchRun() {
         api_key: document.getElementById("apiKey").value,
         spend_cap_usd: parseFloat(document.getElementById("spendCap").value || "0.50"),
         max_repair_turns: parseInt(document.getElementById("repairTurns").value || "2", 10),
+        reasoning_effort: document.getElementById("reasoningEffort").value || "auto",
         auto_review: document.getElementById("autoReview").checked,
         mode,
         goal: (mode === "research" || !explicitTasks.length) ? goalTxt : "",
@@ -1008,6 +1027,8 @@ function renderRun(rec) {
         stage: r.stage || (r.tests_ok ? "passed" : "failed"),
         snippet: r.error || (r.written_files && r.written_files.length ? r.written_files.join(", ") : "Done"),
         repair: r.repair_attempts || 0,
+        effort: r.reasoning_effort || "",
+        subagents: (r.subagents || []).length,
         toks: r.completion_tokens || 0,
         tok_s: r.tok_s
       }))
@@ -1018,6 +1039,8 @@ function renderRun(rec) {
         stage: l.stage || "queued",
         snippet: l.snippet || "Working…",
         repair: 0,
+        effort: l.reasoning_effort || "",
+        subagents: (l.subagents || []).length,
         toks: l.completion_tokens || 0,
         tok_s: l.tok_s ?? null
       }));
@@ -1164,6 +1187,8 @@ function renderRun(rec) {
             <div class="node-top">
               <span class="dot ${st === 'passed' ? 'ok' : (st === 'failed' ? 'err' : 'live')}"></span>
               <span class="badge ${bCls}">${escapeHtml(STAGE_LABEL[st] || st)}</span>
+              ${n.effort ? `<span class="badge">${escapeHtml(n.effort)}</span>` : ""}
+              ${n.subagents > 0 ? `<span class="badge live">+${n.subagents} sub</span>` : ""}
               ${n.repair > 0 ? `<span class="badge warn">fixed ×${n.repair}</span>` : ""}
               ${n.device_name ? `<span class="badge">on ${escapeHtml(n.device_name)}</span>` : ""}
               <div class="spacer"></div>
@@ -1499,6 +1524,7 @@ async function init() {
     document.getElementById("repoPath").value = saved.repoPath || cfg.default_repo;
     if (saved.spendCap) document.getElementById("spendCap").value = saved.spendCap;
     if (saved.repairTurns != null) document.getElementById("repairTurns").value = saved.repairTurns;
+    if (saved.reasoningEffort) document.getElementById("reasoningEffort").value = saved.reasoningEffort;
     if (saved.autoReview != null) document.getElementById("autoReview").checked = saved.autoReview;
     if (saved.resEvalCmd) document.getElementById("resEvalCmd").value = saved.resEvalCmd;
     if (saved.resHealthCmd != null) document.getElementById("resHealthCmd").value = saved.resHealthCmd;

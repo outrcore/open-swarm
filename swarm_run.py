@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import sys
 import time
 from typing import Any, Callable
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SWARM_DIR = Path(__file__).resolve().parent
@@ -151,6 +153,58 @@ def _parse_sse_chunk(
             on_delta("content", c_piece)
 
 
+def build_reasoning_payload_fields(
+    base_url: str,
+    reasoning_effort: str | None,
+    reasoning_budget: int | None = None,
+) -> dict[str, Any]:
+    """Build provider-appropriate reasoning / thinking payload fields (`{}` for `'auto'` or `None`)."""
+    if reasoning_effort is None:
+        return {}
+    from orchestrator import REASONING_BUDGET_TOKENS, normalize_reasoning_effort
+
+    effort = normalize_reasoning_effort(reasoning_effort, default="auto")
+    if effort == "auto":
+        return {}
+    budget = (
+        max(0, int(reasoning_budget))
+        if reasoning_budget is not None
+        else int(REASONING_BUDGET_TOKENS.get(effort, 0))
+    )
+    host = ""
+    try:
+        host = (urllib.parse.urlsplit(str(base_url or "")).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+
+    if "openrouter.ai" in host:
+        if effort == "off":
+            return {"reasoning": {"enabled": False}}
+        return {"reasoning": {"effort": effort}}
+
+    is_local = False
+    if host in ("", "localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        is_local = True
+    else:
+        try:
+            ip_obj = ipaddress.ip_address(host)
+            is_local = (
+                ip_obj.is_loopback
+                or ip_obj.is_private
+                or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in ipaddress.ip_network("100.64.0.0/10"))
+            )
+        except ValueError:
+            is_local = False
+
+    if is_local:
+        return {
+            "chat_template_kwargs": {"enable_thinking": effort != "off"},
+            "reasoning_effort": effort,
+            "reasoning_budget": budget if effort != "off" else 0,
+        }
+    return {"reasoning_effort": ("none" if effort == "off" else effort)}
+
+
 def openai_chat(
     *,
     base_url: str,
@@ -161,6 +215,8 @@ def openai_chat(
     temperature: float = 0.0,
     timeout_s: int = 600,
     stream: bool = False,
+    reasoning_effort: str | None = None,
+    reasoning_budget: int | None = None,
     on_delta: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
@@ -174,6 +230,7 @@ def openai_chat(
     }
     if max_tokens is not None and int(max_tokens) > 0:
         payload["max_tokens"] = int(max_tokens)
+    payload.update(build_reasoning_payload_fields(base_url, reasoning_effort, reasoning_budget))
     if stream:
         payload["stream_options"] = {"include_usage": True}
     req = urllib.request.Request(
@@ -322,10 +379,15 @@ def run_swarm(
     cancel_event: Any = None,
     llm_proxy_url: str = "",
     llm_proxy_token: str = "",
+    reasoning_effort: str = "auto",
+    auto_escalate_reasoning: bool = True,
+    roster_profiles: list[dict[str, Any]] | None = None,
+    max_delegation_depth: int = 2,
+    max_subagents_per_agent: int = 3,
 ) -> dict[str, Any]:
     """Execute `tasks` in parallel isolated git worktrees and return metered diffs + test verdicts."""
     from agent_tools import build_agent_context_brief, detect_file_collisions
-    from orchestrator import plan_task_dag, review_agent_diff
+    from orchestrator import plan_task_dag, resolve_reasoning_effort, review_agent_diff
 
     repo = repo.resolve()
     effective_board_store = board_store if board_store is not None else continuity_store
@@ -336,6 +398,33 @@ def run_swarm(
         else ""
     )
     shared_sys = build_shared_repo_prefix(repo, context_brief=context_brief)
+
+    default_specialist_profiles: list[dict[str, Any]] = [
+        {"kind": "profile", "role": "reviewer", "model": model, "base_url": base_url, "reasoning_effort": "high", "description": "Independent fresh-context code & test quality reviewer"},
+        {"kind": "profile", "role": "debugger", "model": model, "base_url": base_url, "reasoning_effort": "high", "description": "Deep root-cause debugger for tricky failures"},
+        {"kind": "profile", "role": "ui-specialist", "model": model, "base_url": base_url, "reasoning_effort": "low", "description": "Interactive frontend / HTML5 canvas UI builder"},
+        {"kind": "profile", "role": "security-auditor", "model": model, "base_url": base_url, "reasoning_effort": "high", "description": "Security & confinement boundary auditor"},
+        {"kind": "profile", "role": "architect", "model": model, "base_url": base_url, "reasoning_effort": "medium", "description": "API contract and module interface advisor"},
+    ]
+    base_team_roster: list[dict[str, Any]] = []
+    for idx, t in enumerate(tasks):
+        aid = str(t.get("agent_id") or f"coder-{chr(ord('a') + idx)}")
+        base_team_roster.append(
+            {
+                "kind": "peer",
+                "agent_id": aid,
+                "ticket": str(t.get("id") or f"T-{idx+1:03d}"),
+                "title": str(t.get("title") or aid),
+                "lane": str(t.get("lane") or "coder"),
+                "model": str(t.get("model") or t.get("preferred_model") or model),
+            }
+        )
+    base_team_roster.extend(default_specialist_profiles)
+    for prof in roster_profiles or []:
+        if isinstance(prof, dict):
+            entry = dict(prof)
+            entry.setdefault("kind", "profile")
+            base_team_roster.append(entry)
 
     routing_assignments: list[dict[str, Any]] = []
     if route_to_mesh and device_registry is not None:
@@ -387,9 +476,16 @@ def run_swarm(
         agent_id = str(item.get("agent_id") or f"coder-{chr(ord('a') + idx)}")
         ticket_id = str(item.get("id") or f"T-{idx+1:03d}")
         title = str(item.get("title") or ticket_id)
-        item_model = str(item.get("model") or model)
+        item_model = str(item.get("model") or item.get("preferred_model") or model)
         item_base_url = str(item.get("base_url") or base_url)
         item_lane = str(item.get("lane") or "coder")
+        item_requested_effort = item.get("reasoning_effort") if item.get("reasoning_effort") is not None else reasoning_effort
+        init_effort, init_budget = resolve_reasoning_effort(
+            item_requested_effort,
+            lane=item_lane,
+            repair_attempt=0,
+            auto_escalate=auto_escalate_reasoning,
+        )
         raw_item_mt = item.get("max_tokens")
         if raw_item_mt not in (None, "", 0, "0"):
             item_max_tokens: int | None = int(raw_item_mt)
@@ -442,6 +538,8 @@ def run_swarm(
             "title": title,
             "model": item_model,
             "lane": item_lane,
+            "reasoning_effort": init_effort,
+            "reasoning_history": [init_effort],
             "device_id": assigned_device_id,
             "device_name": assigned_device_name,
             "branch": branch,
@@ -455,6 +553,8 @@ def run_swarm(
             "diff": "",
             "repair_attempts": 0,
             "review": None,
+            "subagents": [],
+            "collaborations": [],
             "reasoning_preview": "",
             "output_preview": "",
             "completion_tokens": 0,
@@ -491,6 +591,7 @@ def run_swarm(
                     "device_id": assigned_device_id,
                     "device_name": assigned_device_name,
                     "stage": stage,
+                    "reasoning_effort": res_info["reasoning_effort"],
                     "reasoning_chars": prog_state["reasoning_chars"],
                     "content_chars": prog_state["content_chars"],
                     "prompt_tokens": live_prompt,
@@ -596,7 +697,11 @@ def run_swarm(
             ]
             written: list[str] = []
 
-            def _run_turn(temp_override: float | None = None) -> dict[str, Any]:
+            def _run_turn(
+                temp_override: float | None = None,
+                turn_effort: str = init_effort,
+                turn_budget: int = init_budget,
+            ) -> dict[str, Any]:
                 resp_turn = openai_chat(
                     base_url=item_base_url,
                     api_key=api_key,
@@ -605,6 +710,8 @@ def run_swarm(
                     max_tokens=item_max_tokens,
                     temperature=(item_temp if temp_override is None else float(temp_override)),
                     stream=True,
+                    reasoning_effort=turn_effort,
+                    reasoning_budget=turn_budget,
                     on_delta=_on_delta,
                 )
                 meter.record_usage(
@@ -627,8 +734,13 @@ def run_swarm(
                 _emit_agent(prog_state["stage"], force=True)
                 return resp_turn
 
-            def _run_turn_with_continuations(max_cont: int = 3, temp_override: float | None = None) -> dict[str, Any]:
-                turn_resp = _run_turn(temp_override=temp_override)
+            def _run_turn_with_continuations(
+                max_cont: int = 3,
+                temp_override: float | None = None,
+                turn_effort: str = init_effort,
+                turn_budget: int = init_budget,
+            ) -> dict[str, Any]:
+                turn_resp = _run_turn(temp_override=temp_override, turn_effort=turn_effort, turn_budget=turn_budget)
                 combined = turn_resp.get("content") or ""
                 for _cont_idx in range(max_cont):
                     if turn_resp.get("finish_reason") != "length":
@@ -642,7 +754,7 @@ def run_swarm(
                         }
                     )
                     _emit_agent("coding", force=True)
-                    turn_resp = _run_turn(temp_override=temp_override)
+                    turn_resp = _run_turn(temp_override=temp_override, turn_effort=turn_effort, turn_budget=turn_budget)
                     combined += turn_resp.get("content") or ""
                 merged_resp = dict(turn_resp)
                 merged_resp["content"] = combined
@@ -685,6 +797,211 @@ def run_swarm(
                 res_info["tests_ok"] = tproc.returncode == 0
                 res_info["test_output"] = scrub_secrets((tproc.stdout + "\n" + tproc.stderr).strip())[-2000:]
 
+            can_delegate = bool(item.get("can_delegate", True))
+
+            def _subagent_runner(**kwargs: Any) -> dict[str, Any]:
+                from agent_loop import run_agent_loop, scrub_secrets
+
+                sub_id = str(kwargs.get("subagent_id") or f"{agent_id}/sub")
+                safe_dir = re.sub(r"[^A-Za-z0-9._-]+", "_", sub_id)
+                sub_wt = wt_base / f"sub_{safe_dir}"
+                sub_branch = f"swarm/{run_id}/sub/{safe_dir}"
+                sub_role = str(kwargs.get("role") or "helper")
+                sub_task = str(kwargs.get("task") or "")
+                sub_owned = list(kwargs.get("owned_files") or [])
+                sub_lane = str(kwargs.get("lane") or "coder")
+                sub_req_eff = str(kwargs.get("reasoning_effort") or "auto")
+                sub_eff, sub_bud = resolve_reasoning_effort(sub_req_eff, lane=sub_lane, auto_escalate=False)
+                sub_model = str(kwargs.get("model") or "").strip() or item_model
+                sub_url = str(kwargs.get("base_url") or "").strip() or item_base_url
+                sub_accept = str(kwargs.get("acceptance_cmd") or "").strip()
+                sub_ro = list(kwargs.get("readonly_paths") or item_readonly)
+                sub_depth = int(kwargs.get("delegation_depth") or 1)
+                parent_wt = Path(kwargs.get("worktree") or wt)
+
+                _emit_progress(
+                    {
+                        "kind": "agent_stage",
+                        "agent_id": sub_id,
+                        "ticket": ticket_id,
+                        "title": f"{sub_role} (subagent)",
+                        "device_id": assigned_device_id,
+                        "device_name": assigned_device_name,
+                        "stage": "worktree",
+                        "reasoning_effort": sub_eff,
+                        "snippet": sub_task[:120],
+                    }
+                )
+                _git(repo, "worktree", "add", "-B", sub_branch, str(sub_wt), "HEAD")
+                try:
+                    _git(parent_wt, "add", "-A", check=False)
+                    parent_patch = _git(parent_wt, "diff", "--cached", "HEAD", check=False).stdout
+                    if parent_patch.strip():
+                        subprocess.run(
+                            ["git", "-c", "core.hooksPath=/dev/null", "apply", "--whitespace=nowarn", "-"],
+                            input=parent_patch,
+                            cwd=str(sub_wt),
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                        )
+                        _git(sub_wt, "add", "-A", check=False)
+                        _git(
+                            sub_wt,
+                            "-c", "user.name=OpenSwarm",
+                            "-c", "user.email=swarm@local",
+                            "commit",
+                            "-m", f"chore: sync parent state for {sub_id}",
+                            "--no-verify",
+                            check=False,
+                        )
+                    sub_prompt = (
+                        f"## Subagent Role: {sub_role}\n{sub_task}\n"
+                        + (f"\nOwned files: {', '.join(sub_owned)}\n" if sub_owned else "")
+                        + (f"\nAcceptance command: `{sub_accept}`\n" if sub_accept else "")
+                    )
+                    sub_res = run_agent_loop(
+                        worktree=sub_wt,
+                        system_prompt=shared_sys,
+                        user_prompt=sub_prompt,
+                        base_url=sub_url,
+                        api_key=api_key,
+                        model=sub_model,
+                        agent_id=sub_id,
+                        readonly_paths=sub_ro,
+                        max_turns=max(2, min(6, int(max_tool_turns))),
+                        max_tokens=item_max_tokens,
+                        temperature=item_temp,
+                        meter=meter,
+                        on_progress=_emit_progress,
+                        sandbox_mode=str(item.get("sandbox_mode") or sandbox_mode),
+                        board_store=effective_board_store,
+                        run_id=run_id,
+                        board_callback=board_callback,
+                        device_name=assigned_device_name,
+                        reasoning_effort=sub_eff,
+                        reasoning_budget=sub_bud,
+                        team_roster=base_team_roster,
+                        subagent_runner=_subagent_runner if sub_depth < max_delegation_depth else None,
+                        collaborator_runner=_collaborator_runner,
+                        delegation_depth=sub_depth,
+                        max_delegation_depth=max_delegation_depth,
+                        max_subagents=max_subagents_per_agent,
+                    )
+                    tests_ok = bool(sub_res.get("ok"))
+                    test_err = ""
+                    if sub_accept and (sub_res.get("written_files") or sub_res.get("ok")):
+                        ac_cmd, ac_env = _prepare_shell_cmd_and_env(sub_accept)
+                        ac_proc = subprocess.run(
+                            ac_cmd, cwd=str(sub_wt), shell=True, env=ac_env, capture_output=True, text=True, timeout=60
+                        )
+                        tests_ok = ac_proc.returncode == 0
+                        if not tests_ok:
+                            test_err = scrub_secrets((ac_proc.stdout + "\n" + ac_proc.stderr).strip())[-1200:]
+                    _git(sub_wt, "add", "-A", check=False)
+                    sub_diff = _git(sub_wt, "diff", "--cached", "HEAD", check=False).stdout
+                    return {
+                        "ok": bool(sub_res.get("ok")) and tests_ok,
+                        "tests_ok": tests_ok,
+                        "model": sub_model,
+                        "reasoning_effort": sub_res.get("reasoning_effort") or sub_eff,
+                        "written_files": list(sub_res.get("written_files") or []),
+                        "diff": sub_diff,
+                        "summary": sub_res.get("summary") or "",
+                        "prompt_tokens": int(sub_res.get("prompt_tokens") or 0),
+                        "completion_tokens": int(sub_res.get("completion_tokens") or 0),
+                        "tokens_used": int(sub_res.get("prompt_tokens") or 0) + int(sub_res.get("completion_tokens") or 0),
+                        "error": test_err or sub_res.get("error"),
+                    }
+                finally:
+                    if sub_wt.exists():
+                        _git(repo, "worktree", "remove", "--force", str(sub_wt), check=False)
+                    shutil.rmtree(sub_wt, ignore_errors=True)
+                    _git(repo, "branch", "-D", sub_branch, check=False)
+
+            def _collaborator_runner(**kwargs: Any) -> dict[str, Any]:
+                c_role = str(kwargs.get("role") or "advisor")
+                c_req = str(kwargs.get("request") or "")
+                c_files = dict(kwargs.get("file_snippets") or {})
+                c_req_eff = str(kwargs.get("reasoning_effort") or "auto")
+                c_eff, c_bud = resolve_reasoning_effort(
+                    c_req_eff if c_req_eff != "auto" else "medium",
+                    lane="reviewer",
+                    auto_escalate=False,
+                )
+                c_model = str(kwargs.get("model") or "").strip() or item_model
+                c_url = str(kwargs.get("base_url") or "").strip() or item_base_url
+                collab_id = f"{agent_id}/collab-{c_role}"
+                _emit_progress(
+                    {
+                        "kind": "agent_stage",
+                        "agent_id": collab_id,
+                        "ticket": ticket_id,
+                        "title": f"{c_role} (advisor)",
+                        "device_id": assigned_device_id,
+                        "device_name": assigned_device_name,
+                        "stage": "thinking",
+                        "reasoning_effort": c_eff,
+                        "snippet": c_req[:120],
+                    }
+                )
+                files_txt = "\n\n".join(
+                    f"### {fp}\n```\n{txt}\n```" for fp, txt in list(c_files.items())[:5]
+                )
+                c_msgs = [
+                    {
+                        "role": "system",
+                        "content": f"You are a specialist `{c_role}` collaborator advising `{agent_id}`. Be concise, technical, and actionable.",
+                    },
+                    {
+                        "role": "user",
+                        "content": f"## Request\n{c_req}\n" + (f"\n## Context Files\n{files_txt}" if files_txt else ""),
+                    },
+                ]
+                c_resp = openai_chat(
+                    base_url=c_url,
+                    api_key=api_key,
+                    model=c_model,
+                    messages=c_msgs,
+                    max_tokens=item_max_tokens,
+                    temperature=0.0,
+                    stream=False,
+                    reasoning_effort=c_eff,
+                    reasoning_budget=c_bud,
+                )
+                meter.record_usage(
+                    agent_id,
+                    prompt_tokens=c_resp["prompt_tokens"],
+                    cached_tokens=c_resp["cached_tokens"],
+                    completion_tokens=c_resp["completion_tokens"],
+                    gen_s=c_resp["gen_s"],
+                    ttft_ms=c_resp["ttft_ms"],
+                )
+                _emit_progress(
+                    {
+                        "kind": "agent_stage",
+                        "agent_id": collab_id,
+                        "ticket": ticket_id,
+                        "title": f"{c_role} (advisor)",
+                        "stage": "passed",
+                        "reasoning_effort": c_eff,
+                        "prompt_tokens": int(c_resp["prompt_tokens"]),
+                        "completion_tokens": int(c_resp["completion_tokens"]),
+                        "total_tokens": int(c_resp["prompt_tokens"]) + int(c_resp["completion_tokens"]),
+                        "snippet": str(c_resp.get("content") or "")[-120:],
+                    }
+                )
+                return {
+                    "ok": True,
+                    "model": c_model,
+                    "reasoning_effort": c_eff,
+                    "advice": str(c_resp.get("content") or ""),
+                    "prompt_tokens": int(c_resp["prompt_tokens"]),
+                    "cached_tokens": int(c_resp["cached_tokens"]),
+                    "completion_tokens": int(c_resp["completion_tokens"]),
+                    "tokens_used": int(c_resp["prompt_tokens"]) + int(c_resp["completion_tokens"]),
+                }
+
             resp: dict[str, Any] = {"content": "", "reasoning_content": ""}
             if item_use_tools:
                 from agent_loop import run_agent_loop, scrub_secrets
@@ -695,7 +1012,8 @@ def run_swarm(
                     f"Acceptance command: `{item['acceptance_cmd']}`\n"
                     "Use `list_dir` / `read_file` / `search_code` to inspect files first, make surgical edits via "
                     "`edit_file` or `write_file`, inspect changes with `git_diff`, verify using `run_command`, "
-                    "optionally log insights with `write_note`, and call `finish` when verified."
+                    "optionally use `list_team` / `spawn_subagent` / `request_collaborator` / `set_reasoning_effort`, "
+                    "log insights with `write_note`, and call `finish` when verified."
                 )
                 loop_res = run_agent_loop(
                     worktree=wt,
@@ -717,12 +1035,24 @@ def run_swarm(
                     run_id=run_id,
                     board_callback=board_callback,
                     device_name=assigned_device_name,
+                    reasoning_effort=init_effort,
+                    reasoning_budget=init_budget,
+                    team_roster=base_team_roster,
+                    subagent_runner=_subagent_runner if can_delegate else None,
+                    collaborator_runner=_collaborator_runner if can_delegate else None,
+                    delegation_depth=0,
+                    max_delegation_depth=max_delegation_depth,
+                    max_subagents=max_subagents_per_agent,
                 )
                 res_info["turns"] = int(loop_res.get("turns") or 0)
                 res_info["tool_calls"] = int(loop_res.get("tool_calls") or 0)
                 res_info["tool_histogram"] = dict(loop_res.get("tool_histogram") or {})
                 res_info["loop_warnings"] = int(loop_res.get("loop_warnings") or 0)
                 res_info["notes_path"] = loop_res.get("notes_path")
+                res_info["reasoning_effort"] = loop_res.get("reasoning_effort") or init_effort
+                res_info["reasoning_history"] = list(loop_res.get("reasoning_history") or res_info["reasoning_history"])
+                res_info["subagents"] = list(loop_res.get("subagents") or [])
+                res_info["collaborations"] = list(loop_res.get("collaborations") or [])
                 res_info["completion_tokens"] += int(loop_res.get("completion_tokens") or 0)
                 res_info["prompt_tokens"] += int(loop_res.get("prompt_tokens") or 0)
                 res_info["cached_tokens"] += int(loop_res.get("cached_tokens") or 0)
@@ -736,7 +1066,7 @@ def run_swarm(
                     _run_accept()
                 resp = {"content": res_info["output_preview"], "reasoning_content": ""}
             else:
-                resp = _run_turn_with_continuations()
+                resp = _run_turn_with_continuations(turn_effort=init_effort, turn_budget=init_budget)
                 for rel_w in apply_file_blocks(wt, resp["content"]):
                     if rel_w not in written:
                         written.append(rel_w)
@@ -749,6 +1079,15 @@ def run_swarm(
             ):
                 meter.check_cap()
                 res_info["repair_attempts"] += 1
+                rep_effort, rep_budget = resolve_reasoning_effort(
+                    item_requested_effort,
+                    lane=item_lane,
+                    repair_attempt=res_info["repair_attempts"],
+                    auto_escalate=auto_escalate_reasoning,
+                )
+                res_info["reasoning_effort"] = rep_effort
+                if not res_info["reasoning_history"] or res_info["reasoning_history"][-1] != rep_effort:
+                    res_info["reasoning_history"].append(rep_effort)
                 _emit_agent("repairing", force=True)
                 fail_reason = (
                     res_info["test_output"][-1200:]
@@ -769,7 +1108,11 @@ def run_swarm(
                     },
                 ]
                 repair_temp = min(0.70, 0.25 * res_info["repair_attempts"]) if item_temp <= 0.0 else item_temp
-                resp = _run_turn_with_continuations(temp_override=repair_temp)
+                resp = _run_turn_with_continuations(
+                    temp_override=repair_temp,
+                    turn_effort=rep_effort,
+                    turn_budget=rep_budget,
+                )
                 for rel_w in apply_file_blocks(wt, resp["content"]):
                     if rel_w not in written:
                         written.append(rel_w)

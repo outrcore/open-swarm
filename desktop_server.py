@@ -28,7 +28,7 @@ import urllib.error
 from urllib.parse import parse_qs, urlsplit
 import urllib.request
 
-APP_VERSION = "0.5.3"
+APP_VERSION = "0.5.4"
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -47,7 +47,13 @@ from continuity_store import (  # noqa: E402
 )
 from device_mesh import DeviceRegistry, discover_tailscale_peers  # noqa: E402
 from fleet_scanner import scan_fleet  # noqa: E402
-from orchestrator import LANES, review_agent_diff, run_tournament  # noqa: E402
+from orchestrator import (  # noqa: E402
+    LANES,
+    REASONING_EFFORT_LEVELS,
+    normalize_reasoning_effort,
+    review_agent_diff,
+    run_tournament,
+)
 from research_loop import ResearchConfig, run_research_swarm  # noqa: E402
 from swarm_run import openai_chat, run_swarm  # noqa: E402
 
@@ -507,6 +513,8 @@ class DesktopAppState:
         judge_model: str | None = None,
         judge_base_url: str | None = None,
         use_tool_loop: bool = True,
+        reasoning_effort: str = "auto",
+        auto_escalate_reasoning: bool = True,
         research_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         repo = Path(repo_path).expanduser().resolve()
@@ -604,6 +612,8 @@ class DesktopAppState:
             "max_repair_turns": int(max_repair_turns),
             "auto_review": bool(auto_review),
             "use_tool_loop": bool(use_tool_loop),
+            "reasoning_effort": normalize_reasoning_effort(reasoning_effort, default="auto"),
+            "auto_escalate_reasoning": bool(auto_escalate_reasoning),
             "agents_count": len(live_specs),
             "passed_count": 0,
             "tasks": list(tasks),
@@ -689,6 +699,7 @@ class DesktopAppState:
                         "device_id": str(ev.get("device_id") or prev.get("device_id") or ""),
                         "device_name": str(ev.get("device_name") or prev.get("device_name") or ""),
                         "stage": new_stage,
+                        "reasoning_effort": str(ev.get("reasoning_effort") or prev.get("reasoning_effort") or ""),
                         "reasoning_chars": int(ev.get("reasoning_chars") or 0),
                         "content_chars": int(ev.get("content_chars") or 0),
                         "prompt_tokens": int(ev.get("prompt_tokens") or prev.get("prompt_tokens") or 0),
@@ -780,6 +791,11 @@ class DesktopAppState:
                             api_key=api_key or "outrcore-swarm",
                             continuity_brief=ctx_brief,
                             max_agents=1 if run_mode == "tournament" else 3,
+                            reasoning_effort=(
+                                "medium"
+                                if normalize_reasoning_effort(reasoning_effort, default="auto") == "auto"
+                                else normalize_reasoning_effort(reasoning_effort, default="medium")
+                            ),
                         )
                         with self._lock:
                             cur = self._runs.get(run_id)
@@ -845,6 +861,8 @@ class DesktopAppState:
                             "max_repair_turns": int(max_repair_turns),
                             "auto_review": bool(auto_review),
                             "use_tool_loop": bool(use_tool_loop),
+                            "reasoning_effort": normalize_reasoning_effort(reasoning_effort, default="auto"),
+                            "auto_escalate_reasoning": bool(auto_escalate_reasoning),
                             "continuity_store": self.continuity,
                             "board_store": self.continuity,
                             "run_id": run_id,
@@ -885,6 +903,8 @@ class DesktopAppState:
                         "device_id": str(r.get("device_id") or prev_l.get("device_id") or ""),
                         "device_name": str(r.get("device_name") or prev_l.get("device_name") or ""),
                         "stage": str(r.get("stage") or ("passed" if r.get("tests_ok") else "failed")),
+                        "reasoning_effort": str(r.get("reasoning_effort") or prev_l.get("reasoning_effort") or ""),
+                        "subagents": list(r.get("subagents") or []),
                         "reasoning_chars": len(r.get("reasoning_preview") or "") or prev_l.get("reasoning_chars", 0),
                         "content_chars": len(r.get("output_preview") or "") or prev_l.get("content_chars", 0),
                         "prompt_tokens": int(r.get("prompt_tokens") or prev_l.get("prompt_tokens") or 0),
@@ -1331,6 +1351,7 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                         "csrf_token": state.csrf_token,
                         "presets": load_presets(),
                         "lanes": LANES,
+                        "reasoning_effort_levels": ["auto", *REASONING_EFFORT_LEVELS],
                         "default_repo": _default_repo_path(),
                         "self_build_repo": str(state.self_build_dir),
                         "demo_repo": str(state.runs_dir.parent / "demo_repo"),
@@ -1839,6 +1860,7 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                         api_key=key,
                         continuity_brief=brief,
                         max_agents=int(body.get("max_agents") or 3),
+                        reasoning_effort=str(body.get("reasoning_effort") or "medium"),
                     )
                     self._send_json(200, {"tasks": planned, "continuity_brief": brief})
                 except Exception as exc:
@@ -1883,6 +1905,8 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                         judge_model=(str(body["judge_model"]).strip() if body.get("judge_model") else None),
                         judge_base_url=(str(body["judge_base_url"]).strip() if body.get("judge_base_url") else None),
                         use_tool_loop=bool(body.get("use_tool_loop", True)),
+                        reasoning_effort=str(body.get("reasoning_effort") or "auto"),
+                        auto_escalate_reasoning=bool(body.get("auto_escalate_reasoning", True)),
                         research_config=rc_payload or None,
                     )
                     self._send_json(202, rec)

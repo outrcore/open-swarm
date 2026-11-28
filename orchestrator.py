@@ -28,32 +28,105 @@ if str(HERE) not in sys.path:
 import agent_loop  # noqa: E402
 import swarm_run  # noqa: E402
 
+REASONING_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high", "xhigh")
+REASONING_BUDGET_TOKENS: dict[str, int] = {
+    "off": 0,
+    "low": 512,
+    "medium": 1536,
+    "high": 4096,
+    "xhigh": 8192,
+}
+
 LANES: dict[str, dict[str, Any]] = {
     "mechanical": {
         "label": "Mechanical",
         "description": "Fast deterministic edits, formatting, renames, and simple boilerplate.",
         "default_max_tokens": 1536,
         "temperature": 0.0,
+        "default_reasoning_effort": "off",
     },
     "coder": {
         "label": "Coder",
         "description": "Standard feature implementation, bug fixes, and unit test authoring.",
         "default_max_tokens": 4096,
         "temperature": 0.0,
+        "default_reasoning_effort": "off",
     },
     "deep-reason": {
         "label": "Deep Reason",
         "description": "Complex architecture, multi-file debugging, and careful tradeoff reasoning.",
         "default_max_tokens": 6144,
         "temperature": 0.2,
+        "default_reasoning_effort": "high",
     },
     "reviewer": {
         "label": "Reviewer",
         "description": "Independent critic gate and blind tournament judge.",
         "default_max_tokens": 2048,
         "temperature": 0.0,
+        "default_reasoning_effort": "high",
     },
 }
+
+
+def normalize_reasoning_effort(raw: Any, *, default: str = "auto") -> str:
+    """Normalize reasoning effort strings to `'auto'`, `'off'`, `'low'`, `'medium'`, `'high'`, or `'xhigh'`."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return "medium" if raw else "off"
+    val = str(raw).strip().lower().replace("_", "-")
+    if not val or val == "auto":
+        return "auto"
+    if val in ("off", "none", "disabled", "false", "0", "no"):
+        return "off"
+    if val in ("xhigh", "extra-high", "extrahigh", "max"):
+        return "xhigh"
+    if val in ("low", "medium", "high"):
+        return val
+    return default
+
+
+def escalate_reasoning_effort(current: str, steps: int = 1) -> str:
+    """Step reasoning effort upward along `REASONING_EFFORT_LEVELS`, capped at `'xhigh'`."""
+    norm = normalize_reasoning_effort(current, default="off")
+    if norm == "auto":
+        norm = "off"
+    idx = REASONING_EFFORT_LEVELS.index(norm)
+    next_idx = min(len(REASONING_EFFORT_LEVELS) - 1, max(0, idx + max(0, int(steps))))
+    return REASONING_EFFORT_LEVELS[next_idx]
+
+
+def resolve_reasoning_effort(
+    requested: Any,
+    *,
+    lane: str = "coder",
+    repair_attempt: int = 0,
+    auto_escalate: bool = True,
+) -> tuple[str, int]:
+    """Resolve effective `(reasoning_effort, reasoning_budget_tokens)` for a ticket turn."""
+    norm = normalize_reasoning_effort(requested, default="auto")
+    lane_default = str((LANES.get(lane) or LANES["coder"]).get("default_reasoning_effort") or "off")
+    if norm == "auto":
+        effort = lane_default
+        if auto_escalate and repair_attempt > 0:
+            effort = escalate_reasoning_effort(effort, steps=repair_attempt)
+    elif norm == "off":
+        effort = "off"
+    else:
+        effort = norm
+        if auto_escalate and repair_attempt > 0:
+            effort = escalate_reasoning_effort(effort, steps=repair_attempt)
+    return effort, int(REASONING_BUDGET_TOKENS[effort])
+
+
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or kwarg in params
 
 _VENDOR_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("anthropic", ("claude", "anthropic", "sonnet", "opus", "haiku", "fable")),
@@ -594,9 +667,15 @@ def review_agent_diff(
     allow_same_vendor_fresh: bool = True,
     worktree: Path | str | None = None,
     max_tool_turns: int = 4,
+    reasoning_effort: str = "high",
     chat_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run an independent fresh-context critic gate over a diff and return a structured verdict."""
+    norm_review_effort, review_budget = resolve_reasoning_effort(
+        reasoning_effort,
+        lane="reviewer",
+        auto_escalate=False,
+    )
     eligibility = check_review_eligibility(
         author_model,
         reviewer_model,
@@ -671,15 +750,20 @@ def review_agent_diff(
 
     if worktree_path is None:
         fn = chat_fn or swarm_run.openai_chat
-        resp = fn(
-            base_url=reviewer_base_url,
-            api_key=api_key,
-            model=reviewer_model,
-            messages=messages,
-            max_tokens=LANES["reviewer"]["default_max_tokens"],
-            temperature=LANES["reviewer"]["temperature"],
-            stream=False,
-        )
+        call_kw: dict[str, Any] = {
+            "base_url": reviewer_base_url,
+            "api_key": api_key,
+            "model": reviewer_model,
+            "messages": messages,
+            "max_tokens": LANES["reviewer"]["default_max_tokens"],
+            "temperature": LANES["reviewer"]["temperature"],
+            "stream": False,
+        }
+        if _fn_accepts_kwarg(fn, "reasoning_effort"):
+            call_kw["reasoning_effort"] = norm_review_effort
+        if _fn_accepts_kwarg(fn, "reasoning_budget"):
+            call_kw["reasoning_budget"] = review_budget
+        resp = fn(**call_kw)
         raw_content = str(resp.get("content") or "")
         total_completion_tokens = int(resp.get("completion_tokens") or 0)
         tok_s = resp.get("tok_s")
@@ -688,6 +772,8 @@ def review_agent_diff(
         toolbox = _ReviewerReadOnlyToolbox(worktree_path)
         fn = chat_fn or agent_loop._openai_chat_turn
         accepts_tools = _fn_accepts_tools(fn)
+        accepts_effort = _fn_accepts_kwarg(fn, "reasoning_effort")
+        accepts_budget = _fn_accepts_kwarg(fn, "reasoning_budget")
         turns_budget = max(0, int(max_tool_turns))
         total_completion_tokens = 0
         tok_s = None
@@ -707,6 +793,10 @@ def review_agent_diff(
             }
             if accepts_tools:
                 call_kwargs["tools"] = _REVIEWER_TOOLS_SCHEMA
+            if accepts_effort:
+                call_kwargs["reasoning_effort"] = norm_review_effort
+            if accepts_budget:
+                call_kwargs["reasoning_budget"] = review_budget
 
             resp = fn(**call_kwargs)
             total_completion_tokens += int(resp.get("completion_tokens") or 0)
@@ -776,6 +866,10 @@ def review_agent_diff(
             }
             if accepts_tools:
                 final_kwargs["tools"] = None
+            if accepts_effort:
+                final_kwargs["reasoning_effort"] = norm_review_effort
+            if accepts_budget:
+                final_kwargs["reasoning_budget"] = review_budget
             resp = fn(**final_kwargs)
             total_completion_tokens += int(resp.get("completion_tokens") or 0)
             if resp.get("tok_s") is not None:

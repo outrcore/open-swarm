@@ -1079,6 +1079,38 @@ class ReviewAndRepairAgentTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_dynamic_reasoning_effort_escalation_and_payload_mapping(self) -> None:
+        from orchestrator import escalate_reasoning_effort, normalize_reasoning_effort, resolve_reasoning_effort
+        from swarm_run import build_reasoning_payload_fields
+
+        self.assertEqual(normalize_reasoning_effort("extra-high"), "xhigh")
+        self.assertEqual(normalize_reasoning_effort("none"), "off")
+        self.assertEqual(escalate_reasoning_effort("off", 1), "low")
+        self.assertEqual(escalate_reasoning_effort("high", 2), "xhigh")
+
+        # Auto resolves from lane defaults and escalates on repairs
+        self.assertEqual(resolve_reasoning_effort("auto", lane="coder", repair_attempt=0), ("off", 0))
+        self.assertEqual(resolve_reasoning_effort("auto", lane="coder", repair_attempt=1), ("low", 512))
+        self.assertEqual(resolve_reasoning_effort("auto", lane="coder", repair_attempt=2), ("medium", 1536))
+        self.assertEqual(resolve_reasoning_effort("auto", lane="deep-reason", repair_attempt=0), ("high", 4096))
+        # Explicit off stays pinned
+        self.assertEqual(resolve_reasoning_effort("off", lane="coder", repair_attempt=2), ("off", 0))
+
+        # Provider payload mapping
+        self.assertEqual(build_reasoning_payload_fields("http://127.0.0.1:18727/v1", "auto"), {})
+        self.assertEqual(
+            build_reasoning_payload_fields("http://127.0.0.1:18727/v1", "high"),
+            {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_effort": "high", "reasoning_budget": 4096},
+        )
+        self.assertEqual(
+            build_reasoning_payload_fields("https://openrouter.ai/api/v1", "off"),
+            {"reasoning": {"enabled": False}},
+        )
+        self.assertEqual(
+            build_reasoning_payload_fields("https://api.openai.com/v1", "xhigh"),
+            {"reasoning_effort": "xhigh"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
