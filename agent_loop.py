@@ -1705,7 +1705,7 @@ def _openai_chat_turn(
     tools: list[dict[str, Any]] | None = None,
     max_tokens: int | None = None,
     temperature: float = 0.0,
-    timeout_s: int = 180,
+    timeout_s: int = 600,
     stream: bool = True,
     on_delta: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
@@ -2052,7 +2052,7 @@ def run_agent_loop(
     max_turns: int = 8,
     max_tokens: int | None = None,
     temperature: float = 0.0,
-    timeout_s: int = 180,
+    timeout_s: int = 600,
     compact_threshold_chars: int = 18000,
     meter: Any = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,

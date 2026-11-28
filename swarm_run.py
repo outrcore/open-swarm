@@ -159,7 +159,7 @@ def openai_chat(
     messages: list[dict[str, str]],
     max_tokens: int | None = None,
     temperature: float = 0.0,
-    timeout_s: int = 180,
+    timeout_s: int = 600,
     stream: bool = False,
     on_delta: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
