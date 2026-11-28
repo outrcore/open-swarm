@@ -469,6 +469,27 @@
         <input id="repairTurns" type="number" min="0" max="4" value="2" onchange="savePrefs()" />
       </div>
     </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <div class="pop-field">
+        <label>Thinking Protocol</label>
+        <select id="thinkingStyle" onchange="savePrefs()">
+          <option value="auto">Auto (Lane)</option>
+          <option value="first_principles">First Principles</option>
+          <option value="pragmatic">Pragmatic</option>
+          <option value="invert">Invert / Backwards</option>
+          <option value="adversarial">Adversarial</option>
+        </select>
+      </div>
+      <div class="pop-field">
+        <label>Thought Reviewer</label>
+        <select id="counterPathMode" onchange="savePrefs()">
+          <option value="race_and_share">Steer + Counter-Path</option>
+          <option value="synthesize">Dual Synthesize</option>
+          <option value="steer_only">Steer Only</option>
+          <option value="off">Off</option>
+        </select>
+      </div>
+    </div>
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:12px;">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input id="autoReview" type="checkbox" checked onchange="savePrefs()" /> Auto Critic Review
@@ -701,6 +722,8 @@ function savePrefs() {
       spendCap: document.getElementById("spendCap").value,
       repairTurns: document.getElementById("repairTurns").value,
       reasoningEffort: document.getElementById("reasoningEffort").value,
+      thinkingStyle: document.getElementById("thinkingStyle").value,
+      counterPathMode: document.getElementById("counterPathMode").value,
       autoReview: document.getElementById("autoReview").checked,
       darkMode: document.getElementById("darkToggle").checked,
       resEvalCmd: document.getElementById("resEvalCmd").value,
@@ -903,6 +926,9 @@ async function launchRun() {
         spend_cap_usd: parseFloat(document.getElementById("spendCap").value || "0.50"),
         max_repair_turns: parseInt(document.getElementById("repairTurns").value || "2", 10),
         reasoning_effort: document.getElementById("reasoningEffort").value || "auto",
+        thinking_style: document.getElementById("thinkingStyle").value || "auto",
+        counter_path_mode: document.getElementById("counterPathMode").value || "race_and_share",
+        thought_review: (document.getElementById("counterPathMode").value || "race_and_share") !== "off",
         auto_review: document.getElementById("autoReview").checked,
         mode,
         goal: (mode === "research" || !explicitTasks.length) ? goalTxt : "",
@@ -1067,6 +1093,9 @@ function renderRun(rec) {
         snippet: r.error || (r.written_files && r.written_files.length ? r.written_files.join(", ") : "Done"),
         repair: r.repair_attempts || 0,
         effort: r.reasoning_effort || "",
+        thinking_style: r.thinking_style || "",
+        adopted_from: r.adopted_from || "primary",
+        thought_reviewed: (r.thought_reviews || []).length > 0,
         subagents: (r.subagents || []).length,
         toks: r.completion_tokens || 0,
         tok_s: r.tok_s
@@ -1079,6 +1108,9 @@ function renderRun(rec) {
         snippet: l.snippet || "Working…",
         repair: 0,
         effort: l.reasoning_effort || "",
+        thinking_style: l.thinking_style || "",
+        adopted_from: l.adopted_from || "primary",
+        thought_reviewed: Boolean(l.thought_reviewed),
         subagents: (l.subagents || []).length,
         toks: l.completion_tokens || 0,
         tok_s: l.tok_s ?? null
@@ -1277,6 +1309,9 @@ function renderRun(rec) {
               <span class="dot ${st === 'passed' ? 'ok' : (st === 'failed' ? 'err' : 'live')}"></span>
               <span class="badge ${bCls}">${escapeHtml(STAGE_LABEL[st] || st)}</span>
               ${n.effort ? `<span class="badge">${escapeHtml(n.effort)}</span>` : ""}
+              ${n.thinking_style === 'first_principles' ? `<span class="badge">FP</span>` : ""}
+              ${n.thought_reviewed ? `<span class="badge warn">Steered</span>` : ""}
+              ${n.adopted_from === 'counter_path' ? `<span class="badge ok">Alt-Path Won</span>` : ""}
               ${n.subagents > 0 ? `<span class="badge live">+${n.subagents} sub</span>` : ""}
               ${n.repair > 0 ? `<span class="badge warn">fixed ×${n.repair}</span>` : ""}
               ${n.device_name ? `<span class="badge">on ${escapeHtml(n.device_name)}</span>` : ""}
@@ -1614,6 +1649,8 @@ async function init() {
     if (saved.spendCap) document.getElementById("spendCap").value = saved.spendCap;
     if (saved.repairTurns != null) document.getElementById("repairTurns").value = saved.repairTurns;
     if (saved.reasoningEffort) document.getElementById("reasoningEffort").value = saved.reasoningEffort;
+    if (saved.thinkingStyle) document.getElementById("thinkingStyle").value = saved.thinkingStyle;
+    if (saved.counterPathMode) document.getElementById("counterPathMode").value = saved.counterPathMode;
     if (saved.autoReview != null) document.getElementById("autoReview").checked = saved.autoReview;
     if (saved.resEvalCmd) document.getElementById("resEvalCmd").value = saved.resEvalCmd;
     if (saved.resHealthCmd != null) document.getElementById("resHealthCmd").value = saved.resHealthCmd;

@@ -453,6 +453,7 @@ class DetectFileCollisionsTests(unittest.TestCase):
                             "spec": "Write kernel",
                             "lane": "deep-reason",
                             "reasoning_effort": "xhigh",
+                            "thinking_style": "first_principles",
                             "preferred_model": "outrcore/Qwen3.8-27B-K27",
                             "collaborators": ["security-auditor"],
                             "can_delegate": True,
@@ -477,6 +478,7 @@ class DetectFileCollisionsTests(unittest.TestCase):
             self.assertEqual(seen_kwargs.get("reasoning_effort"), "high")
             self.assertEqual(len(tickets), 1)
             self.assertEqual(tickets[0]["reasoning_effort"], "xhigh")
+            self.assertEqual(tickets[0]["thinking_style"], "first_principles")
             self.assertEqual(tickets[0]["preferred_model"], "outrcore/Qwen3.8-27B-K27")
             self.assertEqual(tickets[0]["collaborators"], ["security-auditor"])
             self.assertTrue(tickets[0]["can_delegate"])

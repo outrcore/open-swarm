@@ -1164,6 +1164,61 @@ class ReviewAndRepairAgentTests(unittest.TestCase):
         self.assertIn("[UPSTREAM FAILED] T1", seen_ctx[1])
         self.assertEqual(dag_out["waves"][1]["failed_dependencies"], [{"task_id": "T2", "failed_depends_on": ["T1"]}])
 
+    def test_first_principles_thinking_styles_trajectory_review_and_synthesis(self) -> None:
+        from orchestrator import (
+            build_thinking_style_directive,
+            normalize_thinking_style,
+            resolve_thinking_style,
+            review_agent_trajectory,
+            synthesize_parallel_solutions,
+        )
+
+        self.assertEqual(normalize_thinking_style("first-principles"), "first_principles")
+        self.assertEqual(normalize_thinking_style("backwards"), "invert")
+        self.assertEqual(resolve_thinking_style("auto", lane="deep-reason"), "first_principles")
+        self.assertEqual(resolve_thinking_style("auto", lane="coder", is_counter_path=True), "invert")
+
+        fp_txt = build_thinking_style_directive("first_principles", root_cause_hint="Check boundary n=0")
+        self.assertIn("First-Principles", fp_txt)
+        self.assertIn("Check boundary n=0", fp_txt)
+        inv_txt = build_thinking_style_directive("invert", banned_assumptions=["assuming sorted input"])
+        self.assertIn("assuming sorted input", inv_txt)
+        self.assertEqual(build_thinking_style_directive("pragmatic"), "")
+
+        crit = review_agent_trajectory(
+            ticket_title="Fix scheduler",
+            ticket_spec="Must detect cycles",
+            diff="+pass",
+            test_output="AssertionError: CycleError not raised",
+            loop_warnings=1,
+            repair_attempts=1,
+            llm_chat_fn=lambda **kw: {
+                "content": json.dumps(
+                    {
+                        "action": "fork_counter_path",
+                        "diagnosis": "DFS missed back-edge tracking",
+                        "first_principles_reset": "Check active recursion stack",
+                        "steering_note": "Maintain grey/black sets",
+                        "counter_path_strategy": "Use Kahn indegree topological sort",
+                        "banned_assumptions": ["only check visited set"],
+                        "recommended_effort": "xhigh",
+                    }
+                ),
+                "prompt_tokens": 40,
+                "completion_tokens": 30,
+            },
+        )
+        self.assertEqual(crit["action"], "fork_counter_path")
+        self.assertEqual(crit["recommended_effort"], "xhigh")
+        self.assertIn("only check visited set", crit["banned_assumptions"])
+
+        syn = synthesize_parallel_solutions(
+            ticket_title="Fix scheduler",
+            primary_result={"tests_ok": False, "diff": ""},
+            counter_result={"tests_ok": True, "diff": "+def plan(): pass"},
+        )
+        self.assertEqual(syn["winner"], "counter_path")
+
 
 if __name__ == "__main__":
     unittest.main()

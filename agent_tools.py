@@ -419,6 +419,11 @@ def _normalize_ticket(item: Any, fallback_goal: str, index: int) -> dict[str, An
         from orchestrator import normalize_reasoning_effort
 
         out_ticket["reasoning_effort"] = normalize_reasoning_effort(raw_effort, default="auto")
+    raw_style = item.get("thinking_style")
+    if raw_style is not None and str(raw_style).strip():
+        from orchestrator import normalize_thinking_style
+
+        out_ticket["thinking_style"] = normalize_thinking_style(raw_style, default="auto")
     if item.get("preferred_model"):
         out_ticket["preferred_model"] = str(item["preferred_model"]).strip()
     if item.get("preferred_role"):
@@ -482,7 +487,7 @@ def decompose_goal_to_tasks(
             "When one module defines shared contracts or APIs used by others, give it an `id`, set `\"phase\": \"contract\"`, "
             "and list its `id` in downstream tickets' `depends_on`.\n"
             "Choose `reasoning_effort` per ticket (`\"off\"` for boilerplate/mechanical, `\"low\"` or `\"medium\"` for standard coding, "
-            "`\"high\"` or `\"xhigh\"` for hard concurrency/architecture bugs) and set `can_delegate: true` plus optional `collaborators` when an agent should consult specialists or spawn subagents.\n"
+            "`\"high\"` or `\"xhigh\"` for hard concurrency/architecture bugs), set `thinking_style` (`\"first_principles\"` for tricky algorithms/debugging/architecture, `\"pragmatic\"` for routine UI/boilerplate), and set `can_delegate: true` plus optional `collaborators` when an agent should consult specialists or spawn subagents.\n"
             "For Python repositories, always write stdlib unittest.TestCase tests and use "
             "'python3 -m unittest <test_file_or_discover>' as acceptance_cmd — never assume pytest or bare 'python' is installed.\n"
             "Respond ONLY with a valid JSON array matching this exact schema:\n"
@@ -490,6 +495,7 @@ def decompose_goal_to_tasks(
             '"acceptance_cmd": "<shell test command>", '
             '"lane": "coder" | "mechanical" | "deep-reason", '
             '"reasoning_effort": "off" | "low" | "medium" | "high" | "xhigh", '
+            '"thinking_style": "auto" | "pragmatic" | "first_principles" | "invert", '
             '"preferred_model": "", '
             '"collaborators": [], '
             '"can_delegate": true, '

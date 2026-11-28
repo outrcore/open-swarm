@@ -828,7 +828,7 @@ class DesktopServerTests(unittest.TestCase):
         self.assertIn('name="open-swarm-csrf"', html)
         st_cfg, cfg = _http_json(f"{self.base}/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertEqual(cfg["version"], "0.5.5")
+        self.assertEqual(cfg["version"], "0.5.6")
         csrf_tok = cfg["csrf_token"]
 
         # 2) Bad Host, bad Origin, and browser Origin without X-OpenSwarm-CSRF are blocked (403)
@@ -999,7 +999,7 @@ class DesktopServerTests(unittest.TestCase):
         self.state._save_run(rec_secret)
         st_exp, exp = _http_json(f"{self.base}/api/runs/gate-run-1/export")
         self.assertEqual(st_exp, 200)
-        self.assertEqual(exp["version"], "0.5.5")
+        self.assertEqual(exp["version"], "0.5.6")
         self.assertEqual(exp["summary_metrics"]["total_turns"], 4)
         self.assertEqual(exp["summary_metrics"]["total_tool_calls"], 9)
         self.assertEqual(exp["summary_metrics"]["tool_histogram"]["run_command"], 4)
@@ -1009,8 +1009,10 @@ class DesktopServerTests(unittest.TestCase):
     def test_v054_config_and_reasoning_effort_run(self) -> None:
         st_cfg, cfg = _http_json(f"{self.base}/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertEqual(cfg["version"], "0.5.5")
+        self.assertEqual(cfg["version"], "0.5.6")
         self.assertEqual(cfg["reasoning_effort_levels"], ["auto", "off", "low", "medium", "high", "xhigh"])
+        self.assertIn("first_principles", cfg["thinking_styles"])
+        self.assertIn("race_and_share", cfg["counter_path_modes"])
 
         st_run, rec = _http_json(
             f"{self.base}/api/runs",
@@ -1020,12 +1022,16 @@ class DesktopServerTests(unittest.TestCase):
                 "backend_url": "http://127.0.0.1:18727/v1",
                 "model": "m",
                 "reasoning_effort": "high",
+                "thinking_style": "first_principles",
+                "counter_path_mode": "synthesize",
                 "auto_escalate_reasoning": False,
                 "tasks": [{"id": "T1", "title": "Reasoned task", "spec": "Do it", "acceptance_cmd": "true"}],
             },
         )
         self.assertEqual(st_run, 202)
         self.assertEqual(rec["reasoning_effort"], "high")
+        self.assertEqual(rec["thinking_style"], "first_principles")
+        self.assertEqual(rec["counter_path_mode"], "synthesize")
         self.assertFalse(rec["auto_escalate_reasoning"])
 
     def test_v055_interactive_agent_questions_endpoints_and_blocking_reply(self) -> None:

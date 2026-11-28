@@ -30,7 +30,7 @@ SWARM_DIR = Path(__file__).resolve().parent
 if str(SWARM_DIR) not in sys.path:
     sys.path.insert(0, str(SWARM_DIR))
 
-CLI_VERSION = "0.5.5"
+CLI_VERSION = "0.5.6"
 
 
 def _default_state_dir() -> Path:
@@ -373,6 +373,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Dynamic reasoning/thinking effort per worker (default: auto).",
     )
     p_run.add_argument(
+        "--thinking-style",
+        default="auto",
+        choices=("auto", "pragmatic", "first_principles", "invert", "adversarial"),
+        help="First-principles / inverted thinking style (default: auto).",
+    )
+    p_run.add_argument(
+        "--counter-path-mode",
+        default="race_and_share",
+        choices=("off", "steer_only", "race_and_share", "synthesize"),
+        help="Thought Reviewer trajectory critique & parallel counter-path mode (default: race_and_share).",
+    )
+    p_run.add_argument(
         "--interactive-questions",
         action="store_true",
         help="Prompt in terminal when an agent asks target='user' a question.",
@@ -492,6 +504,9 @@ def main(argv: list[str] | None = None) -> int:
             api_key=args.api_key,
             spend_cap_usd=args.spend_cap_usd,
             reasoning_effort=args.reasoning_effort,
+            thinking_style=args.thinking_style,
+            counter_path_mode=args.counter_path_mode,
+            thought_review=(args.counter_path_mode != "off"),
             user_question_handler=_cli_question_handler,
         )
         txt = json.dumps(rec, indent=2)

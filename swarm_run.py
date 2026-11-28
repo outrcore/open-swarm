@@ -449,10 +449,25 @@ def run_swarm(
     max_subagents_per_agent: int = 3,
     user_question_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     goal: str = "",
+    thinking_style: str = "auto",
+    thought_review: bool = True,
+    counter_path_mode: str = "race_and_share",
+    trajectory_reviewer_fn: Callable[..., dict[str, Any]] | None = None,
+    synthesizer_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute `tasks` in parallel isolated git worktrees and return metered diffs + test verdicts."""
     from agent_tools import build_agent_context_brief, detect_file_collisions
-    from orchestrator import plan_task_dag, resolve_reasoning_effort, review_agent_diff
+    from orchestrator import (
+        REASONING_BUDGET_TOKENS,
+        build_thinking_style_directive,
+        escalate_reasoning_effort,
+        plan_task_dag,
+        resolve_reasoning_effort,
+        resolve_thinking_style,
+        review_agent_diff,
+        review_agent_trajectory,
+        synthesize_parallel_solutions,
+    )
 
     repo = repo.resolve()
     effective_board_store = board_store if board_store is not None else continuity_store
@@ -470,6 +485,8 @@ def run_swarm(
         {"kind": "profile", "role": "ui-specialist", "model": model, "base_url": base_url, "reasoning_effort": "low", "description": "Interactive frontend / HTML5 canvas UI builder"},
         {"kind": "profile", "role": "security-auditor", "model": model, "base_url": base_url, "reasoning_effort": "high", "description": "Security & confinement boundary auditor"},
         {"kind": "profile", "role": "architect", "model": model, "base_url": base_url, "reasoning_effort": "medium", "description": "API contract and module interface advisor"},
+        {"kind": "profile", "role": "thought-reviewer", "model": model, "base_url": base_url, "reasoning_effort": "high", "thinking_style": "first_principles", "description": "Fresh-context trajectory critic that detects tunnel vision and steers or forks counter-paths"},
+        {"kind": "profile", "role": "first-principles-solver", "model": model, "base_url": base_url, "reasoning_effort": "high", "thinking_style": "first_principles", "description": "First-principles problem solver working backwards from invariants"},
     ]
     base_team_roster: list[dict[str, Any]] = []
     for idx, t in enumerate(tasks):
@@ -551,6 +568,9 @@ def run_swarm(
             repair_attempt=0,
             auto_escalate=auto_escalate_reasoning,
         )
+        item_requested_style = item.get("thinking_style") if item.get("thinking_style") is not None else thinking_style
+        init_style = resolve_thinking_style(item_requested_style, lane=item_lane)
+        fp_directive = build_thinking_style_directive(init_style)
         raw_item_mt = item.get("max_tokens")
         if raw_item_mt not in (None, "", 0, "0"):
             item_max_tokens: int | None = int(raw_item_mt)
@@ -605,6 +625,10 @@ def run_swarm(
             "lane": item_lane,
             "reasoning_effort": init_effort,
             "reasoning_history": [init_effort],
+            "thinking_style": init_style,
+            "thought_reviews": [],
+            "counter_path": None,
+            "adopted_from": "primary",
             "device_id": assigned_device_id,
             "device_name": assigned_device_name,
             "branch": branch,
@@ -753,7 +777,8 @@ def run_swarm(
             user_prompt = (
                 f"## Ticket {res_info['ticket']}: {title}\n"
                 f"{item['spec']}\n\n"
-                f"Acceptance command that will run in this worktree: `{item['acceptance_cmd']}`\n"
+                + (f"{fp_directive}\n\n" if fp_directive else "")
+                + f"Acceptance command that will run in this worktree: `{item['acceptance_cmd']}`\n"
                 "Keep internal reasoning brief (<250 words) so plenty of tokens remain for complete ```file:...``` blocks.\n"
                 "Respond ONLY with ```file:...``` blocks for the files you create or update."
             )
@@ -1204,10 +1229,11 @@ def run_swarm(
                 tool_prompt = (
                     f"## Ticket {res_info['ticket']}: {title}\n"
                     f"{item['spec']}\n\n"
-                    f"Acceptance command: `{item['acceptance_cmd']}`\n"
+                    + (f"{fp_directive}\n\n" if fp_directive else "")
+                    + f"Acceptance command: `{item['acceptance_cmd']}`\n"
                     "Use `list_dir` / `read_file` / `search_code` to inspect files first, make surgical edits via "
                     "`edit_file` or `write_file`, inspect changes with `git_diff`, verify using `run_command`, "
-                    "optionally use `list_team` / `spawn_subagent` / `request_collaborator` / `set_reasoning_effort`, "
+                    "optionally use `list_team` / `spawn_subagent` / `request_collaborator` / `set_reasoning_effort` / `ask_question`, "
                     "log insights with `write_note`, and call `finish` when verified."
                 )
                 loop_res = run_agent_loop(
@@ -1277,6 +1303,220 @@ def run_swarm(
                     _run_accept()
 
             repairs_allowed = max(0, int(max_repair_turns))
+            norm_cp_mode = str(counter_path_mode or "race_and_share").strip().lower()
+            if norm_cp_mode not in ("off", "steer_only", "race_and_share", "synthesize"):
+                norm_cp_mode = "race_and_share"
+            review_traj_fn = trajectory_reviewer_fn or review_agent_trajectory
+            synth_sol_fn = synthesizer_fn or synthesize_parallel_solutions
+            alt_path_ran = False
+
+            def _apply_clean_counter_patch(target_wt: Path, new_diff: str) -> bool:
+                _git(target_wt, "reset", "--hard", "HEAD", check=False)
+                _git(target_wt, "clean", "-fd", check=False)
+                for dep_id in applied_deps:
+                    dep_d = passing_diffs_by_id.get(dep_id, "")
+                    if dep_d.strip():
+                        subprocess.run(
+                            ["git", "-c", "core.hooksPath=/dev/null", "apply", "--whitespace=nowarn", "-"],
+                            input=dep_d,
+                            cwd=str(target_wt),
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                        )
+                        _git(target_wt, "add", "-A", check=False)
+                ap = subprocess.run(
+                    ["git", "-c", "core.hooksPath=/dev/null", "apply", "--whitespace=nowarn", "-"],
+                    input=new_diff,
+                    cwd=str(target_wt),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                return ap.returncode == 0
+
+            def _run_counter_path_worker(critique_obj: dict[str, Any]) -> dict[str, Any]:
+                alt_id = f"{agent_id}/alt-1"
+                safe_alt = re.sub(r"[^A-Za-z0-9._-]+", "_", alt_id)
+                alt_wt = wt_base / f"alt_{safe_alt}"
+                alt_branch = f"swarm/{run_id}/alt/{safe_alt}"
+                alt_eff, alt_bud = resolve_reasoning_effort(
+                    critique_obj.get("recommended_effort") or "high",
+                    lane="deep-reason",
+                    auto_escalate=False,
+                )
+                alt_dir = build_thinking_style_directive(
+                    "invert",
+                    banned_assumptions=list(critique_obj.get("banned_assumptions") or []),
+                    root_cause_hint=(
+                        f"{critique_obj.get('first_principles_reset', '')} "
+                        f"Strategy: {critique_obj.get('counter_path_strategy', '')}"
+                    ).strip(),
+                )
+                _emit_progress(
+                    {
+                        "kind": "agent_stage",
+                        "agent_id": alt_id,
+                        "ticket": ticket_id,
+                        "title": f"{title} [counter-path]",
+                        "device_id": assigned_device_id,
+                        "device_name": assigned_device_name,
+                        "stage": "thinking",
+                        "reasoning_effort": alt_eff,
+                        "thinking_style": "invert",
+                        "snippet": str(critique_obj.get("counter_path_strategy") or "")[:120],
+                    }
+                )
+                _git(repo, "worktree", "add", "-B", alt_branch, str(alt_wt), "HEAD")
+                alt_written: list[str] = []
+                alt_tests_ok = False
+                alt_test_out = ""
+                alt_diff = ""
+                alt_p = 0
+                alt_c = 0
+                alt_o = 0
+                try:
+                    for dep_id in applied_deps:
+                        dep_d = passing_diffs_by_id.get(dep_id, "")
+                        if dep_d.strip():
+                            subprocess.run(
+                                ["git", "-c", "core.hooksPath=/dev/null", "apply", "--whitespace=nowarn", "-"],
+                                input=dep_d,
+                                cwd=str(alt_wt),
+                                text=True,
+                                capture_output=True,
+                                check=False,
+                            )
+                            _git(alt_wt, "add", "-A", check=False)
+                            _git(
+                                alt_wt,
+                                "-c", "user.name=OpenSwarm",
+                                "-c", "user.email=swarm@local",
+                                "commit", "-m", f"chore: alt inherit {dep_id}", "--no-verify",
+                                check=False,
+                            )
+                    alt_prompt = (
+                        f"## Ticket {res_info['ticket']}: {title} [Parallel Counter-Path]\n"
+                        f"{item['spec']}\n\n"
+                        f"{alt_dir}\n\n"
+                        + (f"Failing test output observed on sibling branch:\n```\n{(res_info.get('test_output') or '')[-1000:]}\n```\n\n" if res_info.get("test_output") else "")
+                        + f"Acceptance command: `{item['acceptance_cmd']}`\n"
+                    )
+                    if item_use_tools:
+                        from agent_loop import run_agent_loop, scrub_secrets
+
+                        alt_loop = run_agent_loop(
+                            worktree=alt_wt,
+                            system_prompt=shared_sys,
+                            user_prompt=alt_prompt,
+                            base_url=item_base_url,
+                            api_key=api_key,
+                            model=item_model,
+                            agent_id=alt_id,
+                            readonly_paths=item_readonly,
+                            max_turns=int(item.get("max_tool_turns") or max_tool_turns),
+                            max_tokens=item_max_tokens,
+                            temperature=0.2 if item_temp <= 0.0 else item_temp,
+                            meter=meter,
+                            on_progress=_emit_progress,
+                            sandbox_mode=str(item.get("sandbox_mode") or sandbox_mode),
+                            board_store=effective_board_store,
+                            run_id=run_id,
+                            board_callback=board_callback,
+                            device_name=assigned_device_name,
+                            reasoning_effort=alt_eff,
+                            reasoning_budget=alt_bud,
+                            question_handler=_make_question_handler(
+                                asker_id=alt_id,
+                                parent_id=agent_id,
+                                ctx_desc=alt_prompt,
+                            ),
+                            parent_agent_id=agent_id,
+                        )
+                        alt_written = list(alt_loop.get("written_files") or [])
+                        alt_p = int(alt_loop.get("prompt_tokens") or 0)
+                        alt_c = int(alt_loop.get("cached_tokens") or 0)
+                        alt_o = int(alt_loop.get("completion_tokens") or 0)
+                    else:
+                        from agent_loop import scrub_secrets
+
+                        alt_resp = openai_chat(
+                            base_url=item_base_url,
+                            api_key=api_key,
+                            model=item_model,
+                            messages=[
+                                {"role": "system", "content": shared_sys},
+                                {"role": "user", "content": alt_prompt + "\nRespond ONLY with ```file:...``` blocks."},
+                            ],
+                            max_tokens=item_max_tokens,
+                            temperature=0.25 if item_temp <= 0.0 else item_temp,
+                            stream=True,
+                            reasoning_effort=alt_eff,
+                            reasoning_budget=alt_bud,
+                        )
+                        alt_p = int(alt_resp.get("prompt_tokens") or 0)
+                        alt_c = int(alt_resp.get("cached_tokens") or 0)
+                        alt_o = int(alt_resp.get("completion_tokens") or 0)
+                        meter.record_usage(
+                            alt_id,
+                            prompt_tokens=alt_p,
+                            cached_tokens=alt_c,
+                            completion_tokens=alt_o,
+                            gen_s=float(alt_resp.get("gen_s") or 0.1),
+                            ttft_ms=alt_resp.get("ttft_ms"),
+                        )
+                        alt_written = apply_file_blocks(alt_wt, str(alt_resp.get("content") or ""))
+
+                    if alt_written and item.get("acceptance_cmd"):
+                        ac_cmd, ac_env = _prepare_shell_cmd_and_env(item["acceptance_cmd"])
+                        ac_proc = subprocess.run(
+                            ac_cmd, cwd=str(alt_wt), shell=True, env=ac_env, capture_output=True, text=True, timeout=60
+                        )
+                        alt_tests_ok = ac_proc.returncode == 0
+                        alt_test_out = scrub_secrets((ac_proc.stdout + "\n" + ac_proc.stderr).strip())[-2000:]
+                    elif alt_written:
+                        alt_tests_ok = True
+
+                    _git(alt_wt, "add", "-A", check=False)
+                    alt_diff = _git(alt_wt, "diff", "--cached", "HEAD", check=False).stdout
+                    if alt_tests_ok and effective_board_store is not None and run_id:
+                        try:
+                            effective_board_store.post_board_message(
+                                run_id=run_id,
+                                from_agent=alt_id,
+                                kind="FINDING",
+                                body=f"[SOLUTION_FOUND] Counter-path passed ({', '.join(alt_written)}): {critique_obj.get('first_principles_reset', '')}",
+                                to_agent=agent_id,
+                            )
+                        except Exception:
+                            pass
+                    _emit_progress(
+                        {
+                            "kind": "agent_stage",
+                            "agent_id": alt_id,
+                            "ticket": ticket_id,
+                            "title": f"{title} [counter-path]",
+                            "stage": "passed" if alt_tests_ok else "failed",
+                            "reasoning_effort": alt_eff,
+                            "snippet": f"{'PASSED' if alt_tests_ok else 'FAILED'}: {', '.join(alt_written)}",
+                        }
+                    )
+                    return {
+                        "agent_id": alt_id,
+                        "tests_ok": alt_tests_ok,
+                        "written_files": alt_written,
+                        "diff": alt_diff,
+                        "test_output": alt_test_out,
+                        "prompt_tokens": alt_p,
+                        "cached_tokens": alt_c,
+                        "completion_tokens": alt_o,
+                    }
+                finally:
+                    if alt_wt.exists():
+                        _git(repo, "worktree", "remove", "--force", str(alt_wt), check=False)
+                    shutil.rmtree(alt_wt, ignore_errors=True)
+                    _git(repo, "branch", "-D", alt_branch, check=False)
+
             while repairs_allowed > 0 and res_info["repair_attempts"] < repairs_allowed and (
                 not written or (item.get("acceptance_cmd") and not res_info["tests_ok"])
             ):
@@ -1288,39 +1528,249 @@ def run_swarm(
                     repair_attempt=res_info["repair_attempts"],
                     auto_escalate=auto_escalate_reasoning,
                 )
+
+                critique_obj: dict[str, Any] | None = None
+                steer_block = ""
+                if thought_review and norm_cp_mode != "off":
+                    _git(wt, "add", "-A", check=False)
+                    cur_diff_for_critic = _git(wt, "diff", "--cached", "HEAD", check=False).stdout
+                    critique_obj = review_traj_fn(
+                        ticket_title=title,
+                        ticket_spec=str(item.get("spec") or ""),
+                        diff=cur_diff_for_critic,
+                        test_output=res_info.get("test_output") or "",
+                        reasoning_preview=res_info.get("reasoning_preview") or "",
+                        loop_warnings=int(res_info.get("loop_warnings") or 0),
+                        repair_attempts=int(res_info["repair_attempts"]),
+                        prior_steers=[str(tr.get("steering_note") or "") for tr in res_info["thought_reviews"]],
+                        base_url=item_base_url,
+                        api_key=api_key,
+                        model=item_model,
+                    )
+                    c_p = int(critique_obj.get("prompt_tokens") or 0)
+                    c_c = int(critique_obj.get("cached_tokens") or 0)
+                    c_o = int(critique_obj.get("completion_tokens") or 0)
+                    if c_p or c_o:
+                        meter.record_usage(agent_id, prompt_tokens=c_p, cached_tokens=c_c, completion_tokens=c_o, gen_s=0.1)
+                        res_info["prompt_tokens"] += c_p
+                        res_info["cached_tokens"] += c_c
+                        res_info["completion_tokens"] += c_o
+                    res_info["thought_reviews"].append(critique_obj)
+                    rec_e = str(critique_obj.get("recommended_effort") or "")
+                    if rec_e in ("low", "medium", "high", "xhigh") and item_requested_effort != "off":
+                        levels = ("off", "low", "medium", "high", "xhigh")
+                        if levels.index(rec_e) > levels.index(rep_effort):
+                            rep_effort = rec_e
+                            rep_budget = int(REASONING_BUDGET_TOKENS[rep_effort])
+                    _emit_progress(
+                        {
+                            "kind": "thought_review",
+                            "agent_id": agent_id,
+                            "ticket": ticket_id,
+                            "action": critique_obj.get("action"),
+                            "diagnosis": critique_obj.get("diagnosis"),
+                            "recommended_effort": rep_effort,
+                        }
+                    )
+                    if effective_board_store is not None and run_id:
+                        try:
+                            effective_board_store.post_board_message(
+                                run_id=run_id,
+                                from_agent="thought-reviewer",
+                                kind="FINDING",
+                                body=f"[THOUGHT_REVIEW] ({agent_id} -> {critique_obj.get('action')}): {critique_obj.get('diagnosis')} | Reset: {critique_obj.get('first_principles_reset')}",
+                                to_agent=agent_id,
+                            )
+                        except Exception:
+                            pass
+                    steer_block = (
+                        "\n\n## Trajectory Critic Steer (First-Principles Reset)\n"
+                        f"- **Diagnosis**: {critique_obj.get('diagnosis')}\n"
+                        f"- **Ground-Truth Reset**: {critique_obj.get('first_principles_reset')}\n"
+                        f"- **Action**: {critique_obj.get('steering_note')}\n"
+                    )
+
                 res_info["reasoning_effort"] = rep_effort
                 if not res_info["reasoning_history"] or res_info["reasoning_history"][-1] != rep_effort:
                     res_info["reasoning_history"].append(rep_effort)
                 _emit_agent("repairing", force=True)
+
                 fail_reason = (
                     res_info["test_output"][-1200:]
                     if written and res_info.get("test_output")
-                    else "No ```file:...``` blocks were emitted. Keep reasoning brief and output complete ```file:...``` blocks now."
+                    else "No ```file:...``` blocks or passing changes were emitted. Keep reasoning brief and output complete solution."
                 )
-                convo = [
-                    convo[0],
-                    convo[1],
-                    {"role": "assistant", "content": (resp.get("content") or "")[-6000:]},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Repair attempt {res_info['repair_attempts']}/{repairs_allowed}. Verification failed:\n"
-                            f"```\n{fail_reason}\n```\n"
-                            "Do NOT copy your previous broken code verbatim; fix the specific error shown above and output complete ```file:...``` blocks."
-                        ),
-                    },
-                ]
-                repair_temp = min(0.70, 0.25 * res_info["repair_attempts"]) if item_temp <= 0.0 else item_temp
-                resp = _run_turn_with_continuations(
-                    temp_override=repair_temp,
-                    turn_effort=rep_effort,
-                    turn_budget=rep_budget,
+
+                def _run_primary_repair() -> None:
+                    nonlocal resp
+                    if item_use_tools:
+                        from agent_loop import run_agent_loop, scrub_secrets
+
+                        rep_tool_prompt = (
+                            f"## Repair Attempt {res_info['repair_attempts']}/{repairs_allowed} — {title}\n"
+                            f"{item['spec']}\n\n"
+                            f"Verification failed:\n```\n{fail_reason}\n```"
+                            f"{steer_block}\n"
+                            f"Fix the specific root cause above, verify via `run_command` (`{item['acceptance_cmd']}`), and call `finish`."
+                        )
+                        loop_rep = run_agent_loop(
+                            worktree=wt,
+                            system_prompt=shared_sys,
+                            user_prompt=rep_tool_prompt,
+                            base_url=item_base_url,
+                            api_key=api_key,
+                            model=item_model,
+                            agent_id=agent_id,
+                            readonly_paths=item_readonly,
+                            max_turns=int(item.get("max_tool_turns") or max_tool_turns),
+                            max_tokens=item_max_tokens,
+                            temperature=min(0.5, 0.15 * res_info["repair_attempts"]) if item_temp <= 0.0 else item_temp,
+                            meter=meter,
+                            on_progress=_emit_progress,
+                            on_delta=_on_delta,
+                            sandbox_mode=str(item.get("sandbox_mode") or sandbox_mode),
+                            board_store=effective_board_store,
+                            run_id=run_id,
+                            board_callback=board_callback,
+                            device_name=assigned_device_name,
+                            reasoning_effort=rep_effort,
+                            reasoning_budget=rep_budget,
+                            team_roster=base_team_roster,
+                            subagent_runner=_subagent_runner if can_delegate else None,
+                            collaborator_runner=_collaborator_runner if can_delegate else None,
+                            delegation_depth=0,
+                            max_delegation_depth=max_delegation_depth,
+                            max_subagents=max_subagents_per_agent,
+                            question_handler=_make_question_handler(
+                                asker_id=agent_id,
+                                parent_id="",
+                                ctx_desc=f"{title}\n{item['spec']}",
+                                fallback_model=item_model,
+                                fallback_url=item_base_url,
+                            ),
+                        )
+                        res_info["turns"] = int(res_info.get("turns") or 0) + int(loop_rep.get("turns") or 0)
+                        res_info["tool_calls"] = int(res_info.get("tool_calls") or 0) + int(loop_rep.get("tool_calls") or 0)
+                        res_info["completion_tokens"] += int(loop_rep.get("completion_tokens") or 0)
+                        res_info["prompt_tokens"] += int(loop_rep.get("prompt_tokens") or 0)
+                        res_info["cached_tokens"] += int(loop_rep.get("cached_tokens") or 0)
+                        for rel_w in loop_rep.get("written_files") or []:
+                            if rel_w not in written:
+                                written.append(rel_w)
+                        if (written or loop_rep.get("ok")) and item.get("acceptance_cmd"):
+                            _run_accept()
+                        resp = {"content": scrub_secrets(str(loop_rep.get("summary") or "")), "reasoning_content": ""}
+                    else:
+                        nonlocal convo
+                        convo = [
+                            convo[0],
+                            convo[1],
+                            {"role": "assistant", "content": (resp.get("content") or "")[-6000:]},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Repair attempt {res_info['repair_attempts']}/{repairs_allowed}. Verification failed:\n"
+                                    f"```\n{fail_reason}\n```"
+                                    f"{steer_block}\n"
+                                    "Do NOT copy your previous broken code verbatim; fix the root cause shown above and output complete ```file:...``` blocks."
+                                ),
+                            },
+                        ]
+                        repair_temp = min(0.70, 0.25 * res_info["repair_attempts"]) if item_temp <= 0.0 else item_temp
+                        resp = _run_turn_with_continuations(
+                            temp_override=repair_temp,
+                            turn_effort=rep_effort,
+                            turn_budget=rep_budget,
+                        )
+                        for rel_w in apply_file_blocks(wt, resp["content"]):
+                            if rel_w not in written:
+                                written.append(rel_w)
+                        if written and item.get("acceptance_cmd"):
+                            _run_accept()
+
+                should_fork_alt = (
+                    critique_obj is not None
+                    and critique_obj.get("action") == "fork_counter_path"
+                    and norm_cp_mode in ("race_and_share", "synthesize")
+                    and not alt_path_ran
                 )
-                for rel_w in apply_file_blocks(wt, resp["content"]):
-                    if rel_w not in written:
-                        written.append(rel_w)
-                if written and item.get("acceptance_cmd"):
-                    _run_accept()
+                if should_fork_alt:
+                    alt_path_ran = True
+                    if effective_board_store is not None and run_id:
+                        try:
+                            effective_board_store.post_board_message(
+                                run_id=run_id,
+                                from_agent="thought-reviewer",
+                                kind="FINDING",
+                                body=f"[FORKED_ALT] Launched parallel counter-path `{agent_id}/alt-1` with inverted strategy: {critique_obj.get('counter_path_strategy')}",
+                                to_agent="all",
+                            )
+                        except Exception:
+                            pass
+                    with ThreadPoolExecutor(max_workers=2) as race_pool:
+                        f_primary = race_pool.submit(_run_primary_repair)
+                        f_alt = race_pool.submit(_run_counter_path_worker, critique_obj)
+                        f_primary.result()
+                        alt_res = f_alt.result()
+
+                    res_info["prompt_tokens"] += int(alt_res.get("prompt_tokens") or 0)
+                    res_info["cached_tokens"] += int(alt_res.get("cached_tokens") or 0)
+                    res_info["completion_tokens"] += int(alt_res.get("completion_tokens") or 0)
+
+                    _git(wt, "add", "-A", check=False)
+                    prim_diff = _git(wt, "diff", "--cached", "HEAD", check=False).stdout
+                    synth_res = synth_sol_fn(
+                        ticket_title=title,
+                        primary_result={"tests_ok": res_info["tests_ok"], "diff": prim_diff},
+                        counter_result=alt_res,
+                        base_url=item_base_url,
+                        api_key=api_key,
+                        model=item_model,
+                    )
+                    s_p = int(synth_res.get("prompt_tokens") or 0)
+                    s_o = int(synth_res.get("completion_tokens") or 0)
+                    if s_p or s_o:
+                        meter.record_usage(agent_id, prompt_tokens=s_p, cached_tokens=int(synth_res.get("cached_tokens") or 0), completion_tokens=s_o, gen_s=0.1)
+                        res_info["prompt_tokens"] += s_p
+                        res_info["completion_tokens"] += s_o
+                    res_info["counter_path"] = {
+                        "agent_id": alt_res["agent_id"],
+                        "tests_ok": bool(alt_res["tests_ok"]),
+                        "written_files": list(alt_res["written_files"]),
+                        "winner": synth_res.get("winner"),
+                        "rationale": synth_res.get("rationale"),
+                        "shared_insights": list(synth_res.get("shared_insights") or []),
+                    }
+                    if effective_board_store is not None and run_id and synth_res.get("shared_insights"):
+                        try:
+                            effective_board_store.post_board_message(
+                                run_id=run_id,
+                                from_agent="thought-reviewer",
+                                kind="DECISION",
+                                body=f"[SYNTHESIS] winner={synth_res.get('winner')} — {'; '.join(synth_res['shared_insights'])}",
+                                to_agent="all",
+                            )
+                        except Exception:
+                            pass
+                    if alt_res["tests_ok"] and (not res_info["tests_ok"] or synth_res.get("winner") == "counter_path"):
+                        if alt_res["diff"] and _apply_clean_counter_patch(wt, alt_res["diff"]):
+                            written = list(alt_res["written_files"])
+                            res_info["tests_ok"] = True
+                            res_info["test_output"] = alt_res["test_output"]
+                            res_info["adopted_from"] = "counter_path"
+                else:
+                    _run_primary_repair()
+                    if res_info["tests_ok"] and effective_board_store is not None and run_id and critique_obj is not None:
+                        try:
+                            effective_board_store.post_board_message(
+                                run_id=run_id,
+                                from_agent=agent_id,
+                                kind="FINDING",
+                                body=f"[SOLUTION_FOUND] Steered primary passed after fix ({', '.join(written)}).",
+                                to_agent="all",
+                            )
+                        except Exception:
+                            pass
 
             res_info["written_files"] = written
             if written:

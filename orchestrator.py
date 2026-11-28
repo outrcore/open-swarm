@@ -36,6 +36,8 @@ REASONING_BUDGET_TOKENS: dict[str, int] = {
     "high": 4096,
     "xhigh": 8192,
 }
+THINKING_STYLES: tuple[str, ...] = ("pragmatic", "first_principles", "invert", "adversarial")
+COUNTER_PATH_MODES: tuple[str, ...] = ("off", "steer_only", "race_and_share", "synthesize")
 
 LANES: dict[str, dict[str, Any]] = {
     "mechanical": {
@@ -44,6 +46,7 @@ LANES: dict[str, dict[str, Any]] = {
         "default_max_tokens": 1536,
         "temperature": 0.0,
         "default_reasoning_effort": "off",
+        "default_thinking_style": "pragmatic",
     },
     "coder": {
         "label": "Coder",
@@ -51,6 +54,7 @@ LANES: dict[str, dict[str, Any]] = {
         "default_max_tokens": 4096,
         "temperature": 0.0,
         "default_reasoning_effort": "off",
+        "default_thinking_style": "pragmatic",
     },
     "deep-reason": {
         "label": "Deep Reason",
@@ -58,6 +62,7 @@ LANES: dict[str, dict[str, Any]] = {
         "default_max_tokens": 6144,
         "temperature": 0.2,
         "default_reasoning_effort": "high",
+        "default_thinking_style": "first_principles",
     },
     "reviewer": {
         "label": "Reviewer",
@@ -65,8 +70,86 @@ LANES: dict[str, dict[str, Any]] = {
         "default_max_tokens": 2048,
         "temperature": 0.0,
         "default_reasoning_effort": "high",
+        "default_thinking_style": "first_principles",
     },
 }
+
+
+def normalize_thinking_style(raw: Any, *, default: str = "auto") -> str:
+    """Normalize thinking style to `'auto'`, `'pragmatic'`, `'first_principles'`, `'invert'`, or `'adversarial'`."""
+    if raw is None:
+        return default
+    val = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    if not val or val == "auto":
+        return "auto"
+    if val in ("fp", "first_principle", "first_principles", "firstprinciples", "fundamentals", "derive"):
+        return "first_principles"
+    if val in ("invert", "backwards", "counter", "counter_path", "reset"):
+        return "invert"
+    if val in ("adversarial", "red_team", "edge", "skeptical"):
+        return "adversarial"
+    if val in ("pragmatic", "direct", "standard", "normal"):
+        return "pragmatic"
+    return default
+
+
+def resolve_thinking_style(
+    requested: Any,
+    *,
+    lane: str = "coder",
+    is_counter_path: bool = False,
+) -> str:
+    """Resolve effective thinking style for a worker (`'invert'` for counter-path forks)."""
+    if is_counter_path:
+        return "invert"
+    norm = normalize_thinking_style(requested, default="auto")
+    if norm == "auto":
+        return str((LANES.get(lane) or LANES["coder"]).get("default_thinking_style") or "pragmatic")
+    return norm
+
+
+def build_thinking_style_directive(
+    style: str,
+    *,
+    banned_assumptions: list[str] | None = None,
+    root_cause_hint: str = "",
+) -> str:
+    """Build concise, actionable reasoning-protocol instructions appended to the ticket user prompt."""
+    norm = resolve_thinking_style(style)
+    if norm == "pragmatic":
+        return ""
+    if norm == "first_principles":
+        lines = [
+            "## First-Principles Thinking Protocol",
+            "1. **Strip assumptions**: State the irreducible physical/algorithmic constraints, data shapes, and exact failing or required invariants before writing code.",
+            "2. **Work backwards from ground truth**: Trace what the tests/spec require at the boundary back to your internal state representation — never copy stale helper patterns on faith.",
+            "3. **Prove the core mechanism**: Verify invariants on minimal examples first, then layer edge guards cleanly.",
+        ]
+        if root_cause_hint:
+            lines.append(f"4. **Verified ground-truth hint**: {root_cause_hint.strip()}")
+        return "\n".join(lines)
+    if norm == "invert":
+        banned = [str(b).strip() for b in (banned_assumptions or []) if str(b).strip()]
+        lines = [
+            "## Counter-Path (Inversion & Clean Reset) Protocol",
+            "A sibling attempt stalled hammering on its initial mental model. You are starting fresh from clean base files with an inverted strategy:",
+            "1. **Work backwards from failure**: Inspect the exact contract/invariant required by failing tests before designing your fix.",
+            "2. **Abandon brittle patches**: Replace flawed abstractions cleanly from base primitives rather than adding workarounds.",
+        ]
+        if banned:
+            lines.append("3. **Do NOT repeat these banned assumptions**: " + "; ".join(banned[:5]))
+        if root_cause_hint:
+            lines.append(f"4. **Trajectory Critic root-cause clue**: {root_cause_hint.strip()}")
+        return "\n".join(lines)
+    if norm == "adversarial":
+        return "\n".join(
+            [
+                "## Adversarial Edge-First Protocol",
+                "1. Before coding the happy path, list boundary inputs, malformed data, race conditions, empty states, and tamper cases.",
+                "2. Design data structures and locks so invalid states are unrepresentable.",
+            ]
+        )
+    return ""
 
 
 def normalize_reasoning_effort(raw: Any, *, default: str = "auto") -> str:
@@ -1430,6 +1513,230 @@ def answer_agent_question(
         "answer": ans_txt,
         "rationale": rationale,
         "escalate_to_user": escalate,
+        "prompt_tokens": int(raw_resp.get("prompt_tokens") or 0),
+        "cached_tokens": int(raw_resp.get("cached_tokens") or 0),
+        "completion_tokens": int(raw_resp.get("completion_tokens") or 0),
+    }
+
+
+def review_agent_trajectory(
+    *,
+    ticket_title: str,
+    ticket_spec: str,
+    diff: str = "",
+    test_output: str = "",
+    reasoning_preview: str = "",
+    loop_warnings: int = 0,
+    repair_attempts: int = 0,
+    prior_steers: list[str] | None = None,
+    llm_chat_fn: Callable[..., dict[str, Any]] | None = None,
+    base_url: str = "",
+    api_key: str = "",
+    model: str = "",
+    reasoning_effort: str = "medium",
+) -> dict[str, Any]:
+    """Fresh-context First-Principles Thought Reviewer: detect tunnel vision & steer or fork counter-path."""
+    heuristic_action = (
+        "fork_counter_path"
+        if (int(loop_warnings) >= 1 or int(repair_attempts) >= 2)
+        else ("steer" if int(repair_attempts) >= 1 or bool((test_output or "").strip()) else "continue")
+    )
+    rec_eff = "high" if heuristic_action == "fork_counter_path" else "medium"
+    chat_fn = llm_chat_fn
+    if chat_fn is None and base_url and model:
+        chat_fn = swarm_run.openai_chat
+
+    if chat_fn is None:
+        return {
+            "action": heuristic_action,
+            "diagnosis": "Worker hit repeated verification/loop friction." if heuristic_action != "continue" else "Nominal progress.",
+            "first_principles_reset": "Work backwards from failing test assertions to exact data flow invariants.",
+            "steering_note": "Stop patching symptoms incrementally; verify the failing invariant from first principles.",
+            "counter_path_strategy": "Clean re-implementation from base primitives avoiding previous approach.",
+            "banned_assumptions": [],
+            "recommended_effort": rec_eff,
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+        }
+
+    eff, bud = resolve_reasoning_effort(reasoning_effort, lane="reviewer", auto_escalate=False)
+    sys_prompt = (
+        "You are a First-Principles Trajectory Critic supervising an autonomous coding worker.\n"
+        "Inspect why the worker failed or stalled and decide whether to:\n"
+        "- `continue`: minor typo fixable directly\n"
+        "- `steer`: worker needs a sharp work-backwards correction on its current branch\n"
+        "- `fork_counter_path`: worker is stuck in tunnel vision / loop — launch a parallel counter-path agent from clean base state with an inverted strategy\n"
+        "Respond ONLY with valid JSON:\n"
+        '{"action": "continue"|"steer"|"fork_counter_path", '
+        '"diagnosis": "root cause in <=150 chars", '
+        '"first_principles_reset": "irreducible invariant/truth from test/spec", '
+        '"steering_note": "direct instruction to original worker", '
+        '"counter_path_strategy": "inverted approach for parallel alt worker", '
+        '"banned_assumptions": ["short flawed assumption"], '
+        '"recommended_effort": "low"|"medium"|"high"|"xhigh"}'
+    )
+    user_prompt = (
+        f"## Ticket: {ticket_title}\n{ticket_spec[:1500]}\n\n"
+        f"## Trajectory Metrics\nrepair_attempts={repair_attempts}, loop_warnings={loop_warnings}, prior_steers={len(prior_steers or [])}\n\n"
+        f"## Failing Test / Runtime Output\n```text\n{(test_output or '(none)')[-1500:]}\n```\n\n"
+        f"## Current Diff Tail\n```diff\n{(diff or '(empty diff)')[-2200:]}\n```\n\n"
+        f"## Worker Reasoning Tail\n{(reasoning_preview or '(none)')[-1000:]}\n"
+    )
+    call_kw: dict[str, Any] = {
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": 900,
+        "temperature": 0.0,
+    }
+    if base_url:
+        call_kw["base_url"] = base_url
+    if api_key:
+        call_kw["api_key"] = api_key
+    if model:
+        call_kw["model"] = model
+    if _fn_accepts_kwarg(chat_fn, "stream"):
+        call_kw["stream"] = False
+    if _fn_accepts_kwarg(chat_fn, "reasoning_effort"):
+        call_kw["reasoning_effort"] = eff
+    if _fn_accepts_kwarg(chat_fn, "reasoning_budget"):
+        call_kw["reasoning_budget"] = bud
+
+    raw_resp: dict[str, Any] = {}
+    parsed: dict[str, Any] | None = None
+    try:
+        raw_resp = chat_fn(**call_kw) or {}
+        parsed = _extract_json_dict(str(raw_resp.get("content") or raw_resp.get("reasoning_content") or ""))
+    except Exception:
+        parsed = None
+
+    if not parsed:
+        parsed = {}
+
+    raw_act = str(parsed.get("action") or "").strip().lower().replace("-", "_")
+    action = raw_act if raw_act in ("continue", "steer", "fork_counter_path") else heuristic_action
+    raw_banned = parsed.get("banned_assumptions")
+    banned = [str(x).strip() for x in raw_banned if str(x).strip()] if isinstance(raw_banned, list) else []
+    out_eff = normalize_reasoning_effort(parsed.get("recommended_effort"), default=rec_eff)
+    if out_eff == "auto":
+        out_eff = rec_eff
+
+    return {
+        "action": action,
+        "diagnosis": str(parsed.get("diagnosis") or "").strip() or "Trajectory inspection completed.",
+        "first_principles_reset": str(parsed.get("first_principles_reset") or "").strip()
+        or "Work backwards from failing test invariants.",
+        "steering_note": str(parsed.get("steering_note") or "").strip()
+        or "Address exact failing assertion from first principles.",
+        "counter_path_strategy": str(parsed.get("counter_path_strategy") or "").strip()
+        or "Rebuild from clean primitives banning prior broken assumptions.",
+        "banned_assumptions": banned,
+        "recommended_effort": out_eff,
+        "prompt_tokens": int(raw_resp.get("prompt_tokens") or 0),
+        "cached_tokens": int(raw_resp.get("cached_tokens") or 0),
+        "completion_tokens": int(raw_resp.get("completion_tokens") or 0),
+    }
+
+
+def synthesize_parallel_solutions(
+    *,
+    ticket_title: str,
+    primary_result: dict[str, Any],
+    counter_result: dict[str, Any],
+    board_findings: list[str] | None = None,
+    llm_chat_fn: Callable[..., dict[str, Any]] | None = None,
+    base_url: str = "",
+    api_key: str = "",
+    model: str = "",
+) -> dict[str, Any]:
+    """Compare passing primary vs counter-path solutions, pick cleanest winner, and distill shared insights."""
+    p_ok = bool(primary_result.get("tests_ok"))
+    c_ok = bool(counter_result.get("tests_ok"))
+    p_diff = str(primary_result.get("diff") or "")
+    c_diff = str(counter_result.get("diff") or "")
+
+    if c_ok and not p_ok:
+        return {
+            "winner": "counter_path",
+            "rationale": "Counter-path passed acceptance tests while primary failed.",
+            "shared_insights": ["Adopted inverted counter-path solution after primary stalled."],
+            "optimization_notes": "",
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+        }
+    if p_ok and not c_ok:
+        return {
+            "winner": "primary",
+            "rationale": "Steered primary passed acceptance tests while counter-path failed.",
+            "shared_insights": ["Steered primary recovered after trajectory critique."],
+            "optimization_notes": "",
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+        }
+
+    default_winner = "counter_path" if (len(c_diff.splitlines()) < len(p_diff.splitlines()) and c_diff.strip()) else "primary"
+    chat_fn = llm_chat_fn or (swarm_run.openai_chat if (base_url and model) else None)
+    if chat_fn is None:
+        return {
+            "winner": default_winner,
+            "rationale": "Both paths passed; selected smaller/cleaner diff.",
+            "shared_insights": [f"Both primary and counter-path passed; selected {default_winner}."],
+            "optimization_notes": "",
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+        }
+
+    sys_prompt = (
+        "Both primary and parallel counter-path implementations PASSED tests. Compare both diffs objectively "
+        "for simplicity, correctness, edge-case safety, and speed, then pick the better patch.\n"
+        'Respond ONLY with JSON: {"winner": "primary"|"counter_path", "rationale": "...", "shared_insights": ["..."], "optimization_notes": "..."}'
+    )
+    user_prompt = (
+        f"## Ticket: {ticket_title}\n"
+        + (f"## Shared Board Findings\n" + "\n".join(board_findings[-6:]) + "\n\n" if board_findings else "")
+        + f"## PRIMARY DIFF\n```diff\n{p_diff[:2500]}\n```\n\n"
+        + f"## COUNTER-PATH DIFF\n```diff\n{c_diff[:2500]}\n```\n"
+    )
+    call_kw: dict[str, Any] = {
+        "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
+        "max_tokens": 600,
+        "temperature": 0.0,
+    }
+    if base_url:
+        call_kw["base_url"] = base_url
+    if api_key:
+        call_kw["api_key"] = api_key
+    if model:
+        call_kw["model"] = model
+    if _fn_accepts_kwarg(chat_fn, "stream"):
+        call_kw["stream"] = False
+    if _fn_accepts_kwarg(chat_fn, "reasoning_effort"):
+        call_kw["reasoning_effort"] = "medium"
+
+    raw_resp: dict[str, Any] = {}
+    parsed: dict[str, Any] | None = None
+    try:
+        raw_resp = chat_fn(**call_kw) or {}
+        parsed = _extract_json_dict(str(raw_resp.get("content") or ""))
+    except Exception:
+        parsed = None
+
+    if not parsed:
+        parsed = {}
+    raw_win = str(parsed.get("winner") or "").strip().lower()
+    winner = raw_win if raw_win in ("primary", "counter_path") else default_winner
+    raw_ins = parsed.get("shared_insights")
+    insights = [str(x).strip() for x in raw_ins if str(x).strip()] if isinstance(raw_ins, list) else []
+    return {
+        "winner": winner,
+        "rationale": str(parsed.get("rationale") or "").strip() or f"Selected {winner} from dual passing solutions.",
+        "shared_insights": insights,
+        "optimization_notes": str(parsed.get("optimization_notes") or "").strip(),
         "prompt_tokens": int(raw_resp.get("prompt_tokens") or 0),
         "cached_tokens": int(raw_resp.get("cached_tokens") or 0),
         "completion_tokens": int(raw_resp.get("completion_tokens") or 0),

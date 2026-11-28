@@ -28,7 +28,7 @@ import urllib.error
 from urllib.parse import parse_qs, urlsplit
 import urllib.request
 
-APP_VERSION = "0.5.5"
+APP_VERSION = "0.5.6"
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -48,9 +48,12 @@ from continuity_store import (  # noqa: E402
 from device_mesh import DeviceRegistry, discover_tailscale_peers  # noqa: E402
 from fleet_scanner import scan_fleet  # noqa: E402
 from orchestrator import (  # noqa: E402
+    COUNTER_PATH_MODES,
     LANES,
     REASONING_EFFORT_LEVELS,
+    THINKING_STYLES,
     normalize_reasoning_effort,
+    normalize_thinking_style,
     review_agent_diff,
     run_tournament,
 )
@@ -657,6 +660,9 @@ class DesktopAppState:
         use_tool_loop: bool = True,
         reasoning_effort: str = "auto",
         auto_escalate_reasoning: bool = True,
+        thinking_style: str = "auto",
+        thought_review: bool = True,
+        counter_path_mode: str = "race_and_share",
         research_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         repo = Path(repo_path).expanduser().resolve()
@@ -756,6 +762,9 @@ class DesktopAppState:
             "use_tool_loop": bool(use_tool_loop),
             "reasoning_effort": normalize_reasoning_effort(reasoning_effort, default="auto"),
             "auto_escalate_reasoning": bool(auto_escalate_reasoning),
+            "thinking_style": normalize_thinking_style(thinking_style, default="auto"),
+            "thought_review": bool(thought_review),
+            "counter_path_mode": str(counter_path_mode or "race_and_share").strip().lower(),
             "agents_count": len(live_specs),
             "passed_count": 0,
             "tasks": list(tasks),
@@ -911,6 +920,20 @@ class DesktopAppState:
                             }
                         )
                     should_persist = True
+                elif ev_kind == "thought_review":
+                    aid = str(ev.get("agent_id") or "")
+                    live_map = cur.setdefault("agents_live", {})
+                    if aid in live_map:
+                        live_map[aid]["thought_reviewed"] = True
+                        live_map[aid]["snippet"] = f"Critic ({ev.get('action')}): {str(ev.get('diagnosis') or '')[:90]}"
+                    cur.setdefault("events", []).append(
+                        {
+                            "ts": ev_ts,
+                            "kind": "thought_review",
+                            "msg": f"Thought Reviewer on {aid} -> {ev.get('action')}: {str(ev.get('diagnosis') or '')[:90]}",
+                        }
+                    )
+                    should_persist = True
                 elif ev_kind == "research_step":
                     exps = cur.setdefault("experiments", [])
                     step_rec = {
@@ -1051,6 +1074,9 @@ class DesktopAppState:
                             "use_tool_loop": bool(use_tool_loop),
                             "reasoning_effort": normalize_reasoning_effort(reasoning_effort, default="auto"),
                             "auto_escalate_reasoning": bool(auto_escalate_reasoning),
+                            "thinking_style": normalize_thinking_style(thinking_style, default="auto"),
+                            "thought_review": bool(thought_review),
+                            "counter_path_mode": str(counter_path_mode or "race_and_share").strip().lower(),
                             "continuity_store": self.continuity,
                             "board_store": self.continuity,
                             "run_id": run_id,
@@ -1094,6 +1120,9 @@ class DesktopAppState:
                         "device_name": str(r.get("device_name") or prev_l.get("device_name") or ""),
                         "stage": str(r.get("stage") or ("passed" if r.get("tests_ok") else "failed")),
                         "reasoning_effort": str(r.get("reasoning_effort") or prev_l.get("reasoning_effort") or ""),
+                        "thinking_style": str(r.get("thinking_style") or ""),
+                        "adopted_from": str(r.get("adopted_from") or "primary"),
+                        "thought_reviews": list(r.get("thought_reviews") or []),
                         "subagents": list(r.get("subagents") or []),
                         "reasoning_chars": len(r.get("reasoning_preview") or "") or prev_l.get("reasoning_chars", 0),
                         "content_chars": len(r.get("output_preview") or "") or prev_l.get("content_chars", 0),
@@ -1542,6 +1571,8 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                         "presets": load_presets(),
                         "lanes": LANES,
                         "reasoning_effort_levels": ["auto", *REASONING_EFFORT_LEVELS],
+                        "thinking_styles": ["auto", *THINKING_STYLES],
+                        "counter_path_modes": list(COUNTER_PATH_MODES),
                         "default_repo": _default_repo_path(),
                         "self_build_repo": str(state.self_build_dir),
                         "demo_repo": str(state.runs_dir.parent / "demo_repo"),
@@ -2112,6 +2143,9 @@ def make_handler(state: DesktopAppState, html_path: Path | None = None):
                         use_tool_loop=bool(body.get("use_tool_loop", True)),
                         reasoning_effort=str(body.get("reasoning_effort") or "auto"),
                         auto_escalate_reasoning=bool(body.get("auto_escalate_reasoning", True)),
+                        thinking_style=str(body.get("thinking_style") or "auto"),
+                        thought_review=bool(body.get("thought_review", True)),
+                        counter_path_mode=str(body.get("counter_path_mode") or "race_and_share"),
                         research_config=rc_payload or None,
                     )
                     self._send_json(202, rec)

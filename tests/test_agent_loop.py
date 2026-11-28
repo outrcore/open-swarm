@@ -1468,6 +1468,118 @@ class Phase2BSwarmRunTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_swarm_thought_review_steer_and_parallel_counter_path_adoption(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import subprocess
+        import threading
+        from continuity_store import ContinuityStore
+        from swarm_run import run_swarm
+
+        class _CounterPathMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0") or "0")).decode("utf-8"))
+                user_msgs = "\n".join(str(m.get("content") or "") for m in body.get("messages") or [])
+                if "[Parallel Counter-Path]" in user_msgs:
+                    reply = "```file:buggy.py\ndef solve(x: int) -> int:\n    return x * 2 + 1\n```\n"
+                else:
+                    reply = "```file:buggy.py\ndef solve(x: int) -> int:\n    return x * 2\n```\n"
+                self.send_response(200)
+                if body.get("stream"):
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    chunk = {
+                        "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 40, "completion_tokens": 20},
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                else:
+                    raw = json.dumps(
+                        {
+                            "choices": [{"message": {"role": "assistant", "content": reply}}],
+                            "usage": {"prompt_tokens": 40, "completion_tokens": 20},
+                        }
+                    ).encode("utf-8")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "tests").mkdir()
+            (repo / "buggy.py").write_text("def solve(x: int) -> int:\n    return 0\n", encoding="utf-8")
+            (repo / "tests" / "test_bug.py").write_text(
+                "import unittest\nfrom buggy import solve\n\nclass T(unittest.TestCase):\n    def test_solve(self):\n        self.assertEqual(solve(3), 7)\n",
+                encoding="utf-8",
+            )
+            _g = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+            subprocess.run([*_g, "init"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run([*_g, "config", "user.name", "T"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run([*_g, "config", "user.email", "t@example.com"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run([*_g, "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run([*_g, "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+            store = ContinuityStore(root / "board.sqlite3")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _CounterPathMockHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                rep = run_swarm(
+                    repo=repo,
+                    tasks=[
+                        {
+                            "id": "T-FP",
+                            "title": "Fix solve",
+                            "spec": "Return 2*x + 1",
+                            "acceptance_cmd": "python3 -m unittest tests.test_bug -v",
+                            "use_tool_loop": False,
+                            "thinking_style": "first_principles",
+                        }
+                    ],
+                    base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                    model="m",
+                    max_repair_turns=1,
+                    use_tool_loop=False,
+                    thought_review=True,
+                    counter_path_mode="race_and_share",
+                    continuity_store=store,
+                    run_id="run-cp-1",
+                    trajectory_reviewer_fn=lambda **kw: {
+                        "action": "fork_counter_path",
+                        "diagnosis": "Off-by-one constant missing",
+                        "first_principles_reset": "solve(3) must equal 7",
+                        "steering_note": "Add +1 constant",
+                        "counter_path_strategy": "Clean rewrite from x*2+1 invariant",
+                        "banned_assumptions": ["returning x * 2 without constant"],
+                        "recommended_effort": "high",
+                        "prompt_tokens": 0,
+                        "cached_tokens": 0,
+                        "completion_tokens": 0,
+                    },
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            self.assertEqual(rep["passed_count"], 1)
+            ag = rep["results"][0]
+            self.assertTrue(ag["tests_ok"])
+            self.assertEqual(ag["thinking_style"], "first_principles")
+            self.assertEqual(ag["adopted_from"], "counter_path")
+            self.assertIn("+    return x * 2 + 1", ag["diff"])
+            self.assertEqual(len(ag["thought_reviews"]), 1)
+            self.assertTrue(ag["counter_path"]["tests_ok"])
+            board_txt = "\n".join(m["body"] for m in store.read_board_messages("run-cp-1"))
+            self.assertIn("[THOUGHT_REVIEW]", board_txt)
+            self.assertIn("[FORKED_ALT]", board_txt)
+            self.assertIn("[SOLUTION_FOUND]", board_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
